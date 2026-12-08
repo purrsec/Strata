@@ -55,6 +55,7 @@ class RequestSet:
     decode_tokens: int = 200
     pp_tokens: int = 4096
     long_tokens: int = 0              # 0 = no long prompt
+    long_decode_tokens: int = 0       # >0: also measure decode speed at long_tokens (exercises Inkling Host-KV / TideCache / FreeKV)
     clients: int = 1                  # #4821: more than 1 adds a phase where this many requests decode at once (opt-in: `tune auto --concurrency N`)
     load_rounds: int = 3              # ... measured this many times (the median counts)
 
@@ -70,6 +71,7 @@ class RunResult:
     pp_cold_tok_s: float | None = None
     ttft_s: float | None = None
     pp_long_tok_s: float | None = None
+    long_decode_tok_s: float | None = None     # decode speed measured after long_tokens prompt (when long_decode_tokens > 0)
     load_tok_s: float | None = None            # #4821: all requests' tokens per second while `clients` decode at once (median of the loaded rounds); None for a solo run
     load_runs: list[float] = field(default_factory=list)
     rss_peak_mib: float | None = None
@@ -109,6 +111,10 @@ _FACTS = [
     ("avail_gib", re.compile(r"available ([\d.]+) GiB \(MemAvailable"), float),
     ("loaded_gib", re.compile(r"loaded ([\d.]+) GiB at"), float),
     ("batch_slots", re.compile(r"batch_slots=(\d+)"), int),            # #4821: how many requests the engine really decodes together
+    ("inkling_slots", re.compile(r"\[InkPagedKV\][^\n]*slots=(\d+)"), int),
+    ("inkling_kv_vram_tokens", re.compile(r"shared VRAM pool = \d+ blocks \((\d+) tokens"), int),
+    ("inkling_host_experts", re.compile(r"experts=\d+[^\n/]*/\s*(\d+)\s+host"), int),
+    ("inkling_dflash2", re.compile(r"\[InkDFlash2\]\s+Ready\s+\(mode=(\w+)"), str),
 ]
 
 
@@ -124,10 +130,15 @@ def parse_facts(text: str) -> dict[str, Any]:
                 pass
     if "workers" not in facts and "cpu_threads" in facts:
         facts["workers"] = facts["cpu_threads"]
+    if "batch_slots" not in facts and "inkling_slots" in facts:
+        facts["batch_slots"] = facts["inkling_slots"]
     low = text.lower()
     # the engine's low-RAM resident mode (--resident-experts) says so in its log; "resident experts" alone is the GPU cache's own wording
     facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
-    facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
+    facts["hybrid_experts"] = ("hybrid experts" in low or "hybrid:" in low or int(facts.get("inkling_host_experts") or 0) > 0)
+    facts["inkling_paged_kv"] = "[inkpagedkv] unified paged global kv on" in low
+    facts["inkling_host_slabs"] = "allocated on-demand host slab" in low
+    facts["inkling_tide"] = "[inktidecache]" in low
     facts["unknown_argument"] = bool(re.search(r"unknown argument|unrecognized (?:argument|option)", low))
     return facts
 
@@ -408,11 +419,11 @@ class WorkerEngine:
             return None
         return sum(counts) / wall
 
-    def prompt_once(self, tokens: int) -> dict[str, float | None]:
+    def prompt_once(self, tokens: int, decode_tokens: int = 8) -> dict[str, float | None]:
         self.salt_n += 1
         salt = secrets.token_hex(6)
         text = make_prompt(tokens, salt, self.s.chars_per_token)
-        data = self.chat(text, 8)
+        data = self.chat(text, max(8, int(decode_tokens)))
         t = data.get("timings") or {}
         usage = data.get("usage") or {}
         pt = usage.get("prompt_tokens")
@@ -424,8 +435,10 @@ class WorkerEngine:
         if t.get("cache_n") and t.get("prompt_n") and t["cache_n"] > 0.1 * (t["prompt_n"] + t["cache_n"]):
             rate = None
         ms = t.get("prompt_ms")
+        dec_rate = t.get("predicted_per_second") if decode_tokens >= 32 and int(t.get("predicted_n") or 0) >= max(16, decode_tokens // 2) else None
         return {"rate": float(rate) if rate else None, "ttft_s": float(ms) / 1000.0 if ms else None,
-                "tokens": pt if isinstance(pt, int) else None}
+                "tokens": pt if isinstance(pt, int) else None,
+                "decode_rate": float(dec_rate) if dec_rate else None}
 
     def measure(self, spec: RequestSet) -> RunResult:
         t0 = time.time()
@@ -460,7 +473,10 @@ class WorkerEngine:
             res.pp_cold_tok_s = cold["rate"]
             res.pp_tok_s, res.ttft_s = warm["rate"], warm["ttft_s"]
         if spec.long_tokens:
-            res.pp_long_tok_s = self.prompt_once(spec.long_tokens)["rate"]
+            lp = self.prompt_once(spec.long_tokens, spec.long_decode_tokens or 8)
+            res.pp_long_tok_s = lp["rate"]
+            if spec.long_decode_tokens > 0:
+                res.long_decode_tok_s = lp.get("decode_rate")
         res.rss_peak_mib = tune_engine_peak(self.proc.pid)
         used = tune_machine.gpu_used_mib()
         if used is not None:

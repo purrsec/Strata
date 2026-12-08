@@ -35,7 +35,41 @@ MAX_REPORT_BYTES = 2 * 1024 * 1024
 MAX_APPLICATION_BYTES = 8 * 1024
 MAX_AGE_SECONDS = 30 * 24 * 3600
 ALLOWED_SETTINGS = {"--pcie-frac", "--spec-min-p", "--pool-workers",
-                    "--adapt-every", "--adapt-swaps", "--adapt-decay"}
+                    "--adapt-every", "--adapt-swaps", "--adapt-decay",
+                    "--prefill-pipe", "--kv", "--chunk"}
+ALLOWED_KV_VALUES = frozenset({"fp16", "bf16c", "fp8", "int8"})
+ALLOWED_ENV_KEYS = frozenset({
+    "STRATA_SH_STREAM",
+    "STRATA_ELASTIC_SLOTS",
+    "STRATA_BATCH_PCIE_FRAC",
+    "STRATA_BATCH_QSA_STREAM_OPT",
+    "STRATA_BATCH_SIDE_MIXER",
+    "STRATA_ADAPT_OVERLAP",
+    "STRATA_BATCH_GRAPH_LIMIT",
+    "STRATA_MTP_KV_INT8",
+    "STRATA_PF_FUSED_KERNELS_ONLY",
+    "STRATA_COALESCE_PREFILL",
+    "STRATA_COALESCE_TOKENS",
+    "STRATA_COALESCE_MAX_EFF",
+    "STRATA_COALESCE_WAIT_MS",
+    "STRATA_BATCH_MTP_WIDE",
+    "STRATA_INK_DFLASH_FIXED",
+    "STRATA_INK_DFLASH_COST",
+    "STRATA_INK_DFLASH_MAX_DRAFT",
+    "STRATA_INK_DFLASH_MODE",
+    "STRATA_INK_SPEC",
+    "STRATA_INK_VERIFY_FAST_X",
+    "STRATA_INK_EXACT",
+    "STRATA_INK_DEC_PCIE_SHARE",
+    "STRATA_INK_THREADS",
+    "STRATA_INK_TIER_ROWS",
+    "STRATA_INK_TIER_SWAPS",
+    "STRATA_INK_TIDE_GPU_PCT",
+    "STRATA_INK_HOST_KV_THREADS",
+    "STRATA_INK_SPEC_KV_TOP",
+    "STRATA_INK_SPEC_KV_TAU",
+    "STRATA_INK_GGUF_TC",
+})
 
 
 def _full_folder(name: str):
@@ -92,6 +126,30 @@ def _target(ref: str) -> tuple[Path, dict | None, str | None, dict]:
     return path, profile, revision, profiles.read_run_config(path)
 
 
+def _preview_settings(cfg: dict) -> list[str]:
+    arch = str(cfg.get("arch") or "").lower()
+    exe = str(cfg.get("exe") or "").lower()
+    mname = str(cfg.get("model_name") or "").lower()
+    args = [str(a) for a in (cfg.get("args") or [])]
+    if arch in ("inkling2", "inkling2_loop") or "strata-inkling" in exe or "inkling" in mname:
+        return ["--kv", "--chunk", "STRATA_INK_DFLASH_FIXED", "STRATA_INK_DFLASH_COST",
+                "STRATA_INK_DFLASH_MAX_DRAFT", "STRATA_INK_DFLASH_MODE", "STRATA_INK_VERIFY_FAST_X",
+                "STRATA_INK_EXACT", "STRATA_INK_DEC_PCIE_SHARE", "STRATA_INK_THREADS",
+                "STRATA_INK_TIDE_GPU_PCT", "STRATA_INK_HOST_KV_THREADS",
+                "STRATA_INK_SPEC_KV_TOP", "STRATA_INK_SPEC_KV_TAU"]
+    base = ["--pcie-frac", "--spec-min-p", "--pool-workers",
+            "--adapt-every", "--adapt-swaps", "--adapt-decay"]
+    parallel = int(cfg.get("parallel") or 0)
+    if "--batch" in args:
+        i = args.index("--batch")
+        if i + 1 < len(args) and args[i + 1].isdigit():
+            parallel = max(parallel, int(args[i + 1]))
+    if parallel >= 2:
+        base += ["STRATA_ELASTIC_SLOTS", "STRATA_BATCH_PCIE_FRAC", "STRATA_BATCH_QSA_STREAM_OPT",
+                 "STRATA_BATCH_SIDE_MIXER", "STRATA_MTP_KV_INT8", "STRATA_COALESCE_PREFILL"]
+    return base
+
+
 def preview(ref: str) -> dict:
     """Inspect a proposed decode sweep without starting the engine or writing files."""
     path, profile, revision, cfg = _target(ref)
@@ -105,8 +163,7 @@ def preview(ref: str) -> dict:
             "devices_selected": cfg.get("gpu"), "tool": "tools/calibrate.py",
             "tool_available": _tools_available(),
             "estimated_minutes": [15, 30], "requires_exclusive_engine": True,
-            "settings_measured": ["--pcie-frac", "--spec-min-p", "--pool-workers",
-                                  "--adapt-every", "--adapt-swaps", "--adapt-decay"],
+            "settings_measured": _preview_settings(cfg),
             "component_preflight": components, "hardware_identity": "unverified_until_measurement",
             "would_start_engine": False, "would_write_config": False}
 
@@ -173,6 +230,11 @@ def _validate_settings(settings: object) -> dict[str, str]:
     for flag, raw in settings.items():
         if not isinstance(raw, str) or len(raw) > 32:
             raise ProfileError(f"calibration setting {flag} must be a short string", 5)
+        if flag == "--kv":
+            if raw.lower() not in ALLOWED_KV_VALUES:
+                raise ProfileError(f"calibration setting {flag} has unsupported KV format", 5)
+            out[flag] = raw.lower()
+            continue
         try:
             number = float(raw)
         except ValueError:
@@ -186,6 +248,19 @@ def _validate_settings(settings: object) -> dict[str, str]:
             if not raw.isdecimal() or not 1 <= int(raw) <= 8192:
                 raise ProfileError(f"calibration setting {flag} must be a positive whole number", 5)
         out[flag] = raw
+    return out
+
+
+def _validate_env(env: object) -> dict[str, str]:
+    if env is None:
+        return {}
+    if not isinstance(env, dict) or set(env) - ALLOWED_ENV_KEYS:
+        raise ProfileError("calibration report has unsupported environment variables", 5)
+    out: dict[str, str] = {}
+    for key, raw in env.items():
+        if not isinstance(raw, str) or not raw or len(raw) > 32:
+            raise ProfileError(f"calibration env {key} must be a short non-empty string", 5)
+        out[key] = raw
     return out
 
 
@@ -314,6 +389,7 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
     if not isinstance(result, dict) or not isinstance(result.get("report"), dict):
         raise ProfileError("calibration returned no measurement report", 6)
     settings = _validate_settings(result.get("settings"))
+    calibrated_env = _validate_env(result.get("env"))
     try:
         end_path, end_profile, end_revision, end_cfg = _target(ref)
         unchanged = path == end_path and identity == _identity(end_path, end_cfg, end_profile, end_revision)
@@ -323,6 +399,8 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
               "report_id": uuid.uuid4().hex, "created_at": time.time(), "source_config": str(path),
               "identity": identity, "applicable": unchanged, "settings": settings,
               "measurements": result["report"]}
+    if calibrated_env:
+        report["env"] = calibrated_env
     if job_id is not None:
         if not re.fullmatch(r"[0-9a-f]{32}", job_id):
             raise ProfileError("calibration job ID is invalid", 5)
@@ -355,6 +433,8 @@ def load_report(path: Path) -> dict:
             not re.fullmatch(r"[0-9a-f]{32}", str(report.get("report_id", ""))):
         raise ProfileError("unsupported calibration report", 5)
     _validate_settings(report.get("settings"))
+    if "env" in report:
+        _validate_env(report.get("env"))
     if report.get("body_sha256") != _body_sha256(report):
         raise ProfileError("calibration report contents changed after measurement", 5)
     return report
@@ -378,29 +458,30 @@ def review(ref: str, report_path: Path) -> dict:
             reasons.append("source_engine_model_or_hardware_changed")
     except ProfileError as exc:
         reasons.append(f"identity_unavailable:{exc.exit_code}")
-    after = cal.apply(cfg["args"], report["settings"])
-    return {"schema_version": 1, "report_id": report.get("report_id"), "profile": profile["id"] if profile else None,
-            "source_config": str(path), "applicable": not reasons, "reasons": reasons,
-            "settings": report["settings"], "before_args": cfg["args"], "after_args": after,
-            "measurements": report["measurements"], "model_integrity": "metadata_only_unverified"}
+    after = cal.apply(cfg["args"], report["settings"], inkling=cal.is_inkling_cfg(cfg))
+    calibrated_env = _validate_env(report.get("env"))
+    after_env = cal.apply_env(cfg.get("env"), calibrated_env) if calibrated_env else dict(cfg.get("env") or {})
+    out_rev = {"schema_version": 1, "report_id": report.get("report_id"), "profile": profile["id"] if profile else None,
+               "source_config": str(path), "applicable": not reasons, "reasons": reasons,
+               "settings": report["settings"], "before_args": cfg["args"], "after_args": after,
+               "measurements": report["measurements"], "model_integrity": "metadata_only_unverified"}
+    if calibrated_env:
+        out_rev["env"] = calibrated_env
+        out_rev["before_env"] = dict(cfg.get("env") or {})
+        out_rev["after_env"] = after_env
+    return out_rev
 
 
 def _smoke(cfg: dict, source_path: Path) -> int:
     """Start the candidate and require at least one generated token before writing it."""
-    import strata_tokenizer as st
     from serve.server import StrataEngine, child_env, engine_args
     cal = _full_folder("tools.calibrate")
     tokdir = _resolved(cfg["tokenizer"], cfg, source_path)
-    vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
-    tokens = [None] * len(vocab)
-    for token, index in vocab.items():
-        tokens[index] = token
-    tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tokdir / "token_type.json").read_text(encoding="utf-8")))
+    tok = cal.load_tokenizer(tokdir)
     engine = StrataEngine(str(_resolved(cfg["exe"], cfg, source_path)), engine_args(cfg),
                           cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg))
     try:
-        ids = cal.chat_ids(tok, "Say OK.")
+        ids = cal.inkling_chat_ids(tok, "Say OK.") if cal.is_inkling_cfg(cfg) else cal.chat_ids(tok, "Say OK.")
         count = sum(token is not None for token in engine.generate(ids, 16, {"temperature": 0}, threading.Event()))
         if count < 1:
             raise ProfileError("candidate engine produced no tokens in smoke generation", 6)
@@ -552,6 +633,8 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
         raise ProfileError("run config changed before calibration apply", 6)
     candidate = copy.deepcopy(cfg)
     candidate["args"] = preview["after_args"]
+    if "after_env" in preview:
+        candidate["env"] = preview["after_env"]
     from strata_control import arg_layers
     arg_layers.record_calibration(candidate, cfg, report["settings"])     # the origin is kept: a launch puts these over Auto again (#5132)
     smoke_candidate = _runtime_cfg(candidate, profile)

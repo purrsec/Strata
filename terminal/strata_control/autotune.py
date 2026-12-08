@@ -150,6 +150,10 @@ def metric(run: dict[str, Any] | RunResult, use: str) -> float | None:
     if use == "prompt":                       # a prompt-only knob (the chunk size): long-prompt speed, the 4K prompt otherwise
         p = get("pp_long_tok_s") or get("pp_tok_s")
         return float(p) if p else None
+    if use == "long_decode":                  # Inkling Host-KV / TideCache / FreeKV knob: decode at long context when measured
+        ld = get("long_decode_tok_s")
+        if ld:
+            return float(ld)
     d = get("decode_tok_s")
     if not d:
         return None
@@ -385,13 +389,19 @@ class Tuner:
 
     def _spec(self) -> RequestSet:
         long_tokens = 0
-        if self.ctx.context_tokens >= 65536:
+        long_decode_tokens = 0
+        if self.ctx.family == "inkling-2-mini" and self.ctx.context_tokens >= 131072:
+            # Inkling 1M paged KV: decode past the VRAM KV pool (~92K-113K on 24 GB) so Host-KV / TideCache / FreeKV are measured
+            long_tokens = min(131072, int(0.75 * self.ctx.context_tokens))
+            long_decode_tokens = 128 if self.o.mode == "thorough" or self.ctx.base_env.get("STRATA_INK_SPEC_KV") == "1" else 64
+        elif self.ctx.context_tokens >= 65536:
             # long contexts mean long prompts: the chunk size (spec 4.3) only shows on a long one
             long_tokens = min(98304, int(0.75 * self.ctx.context_tokens))
         elif self.o.use == "coding" and self.o.mode == "thorough":
             long_tokens = min(28000, int(0.8 * self.ctx.context_tokens))
         return RequestSet(warmups=2 if self.o.mode == "thorough" else 1, decodes=5, decode_tokens=200,
                           pp_tokens=4096 if self.ctx.context_tokens >= 6000 else 1024, long_tokens=long_tokens,
+                          long_decode_tokens=long_decode_tokens,
                           clients=max(1, int(self.o.concurrency or 1)))
 
     def _run_stages(self) -> None:
@@ -440,7 +450,7 @@ class Tuner:
         per_arm = o.rounds or 2
         arms = [ArmReport(p.arm.id, p.arm.label, dict(p.args), dict(p.env), p.arm.answer) for p in planned]
         by_id = {a.id: a for a in arms}
-        by_use = {p.arm.id: ("prompt" if p.arm.metric == "prompt" else o.use) for p in planned}
+        by_use = {p.arm.id: (p.arm.metric if p.arm.metric in ("prompt", "long_decode") else o.use) for p in planned}
         self.planned_runs = self.done_runs + per_arm * (len(planned) + 1) - 1 + 1 + (o.confirm_pairs or 0) * 2
         if not planned:
             self._say("plan", "No other setting is worth trying on this PC")
@@ -762,6 +772,8 @@ class Tuner:
         `--spec-min-p`), so it changes nothing: whatever it "gains" is the bias of sending a setting at all (the first run
         after an idle gap, the order). A value must beat the default by the margin AND beat the control by the margin in every
         round. A win here is only a candidate: the tuner confirms it afterwards in a fresh engine. One value per key can win."""
+        if self.ctx.family == "inkling-2-mini":
+            return []
         points: list[tuple[str, Any]] = []
         for spec in tune_knobs.PER_REQUEST:
             if self.ctx.backend not in spec["backends"]:
@@ -870,10 +882,18 @@ def split_args(argv: list[str]) -> list[str]:
     return [str(a) for a in argv]
 
 
-def detect_family(args: list[str]) -> str:
+def detect_family(args: list[str], cfg: dict[str, Any] | None = None) -> str:
+    if isinstance(cfg, dict):
+        arch = str(cfg.get("arch") or "").lower()
+        exe = str(cfg.get("exe") or "").lower()
+        mname = str(cfg.get("model_name") or "").lower()
+        if arch in ("inkling2", "inkling2_loop") or "strata-inkling" in exe or "inkling" in mname:
+            return "inkling-2-mini"
     for i, a in enumerate(args):
         if a == "--mtp" and i + 1 < len(args):
             return "qwen36" if str(args[i + 1]).isdigit() else "flash-next"
+        if a in ("--native", "--model") and i + 1 < len(args) and "inkling" in str(args[i + 1]).lower():
+            return "inkling-2-mini"
     if "--pack" in args or "--native" in args:
         return "flash-next"
     return "flash-next"
@@ -924,12 +944,14 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         except Exception:  # noqa: BLE001
             arch = None
     return tune_knobs.Context(
-        backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used)),
+        backend=backend, family=family or detect_family(args, cfg), gpu_count=max(1, len(used)),
         vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,
-        allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args)
+        allow_nonrepeatable=opts.allow_nonrepeatable, engine_flags=engine_flags, base_args=args,
+        concurrency=max(1, int(opts.concurrency or 1)),
+        base_env={str(k): str(v) for k, v in (cfg.get("env") or {}).items() if v is not None})
 
 
 # --------------------------------------------------------------------------- the short "still good?" re-check (8.3)

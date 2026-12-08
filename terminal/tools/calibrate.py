@@ -63,6 +63,52 @@ SWEEP_ROUNDS = 3                   # how many times the sweep visits each value 
 SH_STREAM = "STRATA_SH_STREAM"
 ADAPT_CANDIDATES = (None, ("1", "80", "0.97"), ("1", "160", "0.97"))
 ADAPT_FLAGS = ("--adapt-every", "--adapt-swaps", "--adapt-decay")
+# PR #7180 single-GPU multi-slot batch calibration knobs (flash-next with --batch >= 2)
+BATCH_PCIE_FRACS = ("0.00", "0.20", "0.35", "0.55")
+BATCH_ENV_KEYS = (
+    "STRATA_ELASTIC_SLOTS",
+    "STRATA_BATCH_PCIE_FRAC",
+    "STRATA_BATCH_QSA_STREAM_OPT",
+    "STRATA_BATCH_SIDE_MIXER",
+    "STRATA_ADAPT_OVERLAP",
+    "STRATA_BATCH_GRAPH_LIMIT",
+    "STRATA_MTP_KV_INT8",
+    "STRATA_PF_FUSED_KERNELS_ONLY",
+    "STRATA_COALESCE_PREFILL",
+    "STRATA_COALESCE_TOKENS",
+    "STRATA_COALESCE_MAX_EFF",
+    "STRATA_COALESCE_WAIT_MS",
+    "STRATA_BATCH_MTP_WIDE",
+)
+# Inkling-2-Mini calibration candidates (feat/inkling-dflash2)
+INK_DFLASH_COSTS = ("1.5", "2.0", "2.5", "3.5", "4.5")
+INK_DFLASH_MAX_DRAFTS = ("4", "5", "6", "7")
+INK_DFLASH_MODES = ("hybrid", "gpu", "stream")
+INK_DEC_PCIE_SHARES = ("0.0", "0.25", "0.50", "0.75", "1.0")
+INK_TIER_CANDIDATES = (None, ("2", "32"), ("1", "32"))
+INK_TIDE_GPU_PCTS = ("20", "35", "42", "55", "70", "85")
+INK_SPEC_KV_TOPS = ("24", "32", "36", "48")
+INK_SPEC_KV_TAUS = ("0.72", "0.78", "0.85")
+INK_CHUNKS = ("1024", "2048", "4096")
+INK_GGUF_TCS = ("16", "24", "32")
+INK_ENV_KEYS = (
+    "STRATA_INK_DFLASH_FIXED",
+    "STRATA_INK_DFLASH_COST",
+    "STRATA_INK_DFLASH_MAX_DRAFT",
+    "STRATA_INK_DFLASH_MODE",
+    "STRATA_INK_SPEC",
+    "STRATA_INK_VERIFY_FAST_X",
+    "STRATA_INK_EXACT",
+    "STRATA_INK_DEC_PCIE_SHARE",
+    "STRATA_INK_THREADS",
+    "STRATA_INK_TIER_ROWS",
+    "STRATA_INK_TIER_SWAPS",
+    "STRATA_INK_TIDE_GPU_PCT",
+    "STRATA_INK_HOST_KV_THREADS",
+    "STRATA_INK_SPEC_KV_TOP",
+    "STRATA_INK_SPEC_KV_TAU",
+    "STRATA_INK_GGUF_TC",
+)
 MAX_NEW = 128
 # the expert tier follows a text over some windows: 128-token answers end before it shows (on a Xeon E5-2673 v3 with
 # DDR3, every 1 / 160 / 0.97 measured +0.7% with 128 tokens and +7.9% with 512-token answers), so its step uses these
@@ -94,6 +140,46 @@ def _progress(callback, stage: str, completed: int, total: int):
 def chat_ids(tok, text: str) -> list[int]:
     return tok.encode(f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                       parse_special=True)
+
+
+def inkling_chat_ids(tok, text: str) -> list[int]:
+    """Encode a calibration prompt for Inkling-2-Mini (o200k channel tokens, falling back to plain encode)."""
+    ids = tok.encode(
+        f"<|begin_of_text|><|message_user|><|content_text|>{text}<|end_message|>"
+        f"<|message_model|><|content_text|>",
+        parse_special=True,
+    )
+    return ids or tok.encode(text, parse_special=False) or [0]
+
+
+def is_inkling_cfg(cfg: dict) -> bool:
+    arch = str(cfg.get("arch") or "").lower()
+    exe = str(cfg.get("exe") or "").lower()
+    mname = str(cfg.get("model_name") or "").lower()
+    if arch in ("inkling2", "inkling2_loop") or "strata-inkling" in exe or "inkling" in mname:
+        return True
+    args = [str(a) for a in (cfg.get("args") or [])]
+    native = arg_value(args, "--native") or arg_value(args, "--model") or ""
+    return "inkling" in native.lower()
+
+
+def load_tokenizer(tpath: Path):
+    """Load a Strata tokenizer directory identically to serve/server.py (supports Qwen and Inkling o200k)."""
+    import strata_tokenizer as ST
+    vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+    toks = [None] * len(vocab)
+    for t, i in vocab.items():
+        toks[i] = t
+    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+    types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
+    tcfg = {}
+    try:
+        tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    if tcfg.get("pre") or tcfg.get("special_ids"):
+        return ST.Tokenizer(toks, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+    return ST.Tokenizer(toks, merges, types)
 
 
 def arg_value(args: list[str], flag: str) -> str | None:
@@ -137,12 +223,20 @@ def host_worker_extras() -> list[int]:
         return []
 
 
-def doc_prompt(tok):
+def doc_prompt(tok, *, inkling: bool = False):
     """`make(i, n)`: a fresh prompt of about n tokens - the same stretch of the docs' text for every i, after a header
     that differs for every i, so no read reuses an earlier one's cache and the reads differ only in their chunks (where
     experts are streamed, the read speed depends on the text: a different stretch per read measured the text)."""
     text = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted((ROOT / "docs" if (ROOT / "docs").is_dir() else ROOT.parent / "docs").glob("*.md")))
     body = tok.encode(text, parse_special=False) or [0]
+    if inkling:
+        tail = tok.encode("<|end_message|><|message_model|><|content_text|>", parse_special=True)
+
+        def make(i: int, n: int) -> list[int]:
+            head = tok.encode(f"<|begin_of_text|><|message_user|><|content_text|>[calibration read {i}] Summarize:\n",
+                              parse_special=True)
+            return head + (body * (n // len(body) + 1))[:n] + tail
+        return make
     tail = tok.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", parse_special=True)
 
     def make(i: int, n: int) -> list[int]:
@@ -227,9 +321,79 @@ class Session:
         for _ in range(rounds):
             self.rate()
 
+    def batch_rate(self, concurrency: int, max_new: int | None = None,
+                   prompts: list[list[int]] | None = None) -> float:
+        """Aggregate decode tok/s across `concurrency` simultaneous requests (exercises multi-slot batching)."""
+        n_req = max(2, int(concurrency))
+        gen_n = max_new or MAX_NEW
+        req_ids = prompts if prompts and len(prompts) >= n_req else [
+            self.ids_list[i % len(self.ids_list)] for i in range(n_req)
+        ]
+        counts = [0] * n_req
+        rates = [0.0] * n_req
+        errors: list[BaseException] = []
+        cancel = self.cancel_event or threading.Event()
+
+        def worker(i: int) -> None:
+            try:
+                sampling = {"temperature": 0}
+                n = sum(1 for t in self.engine.generate(req_ids[i], gen_n, sampling, cancel) if t is not None)
+                counts[i] = n
+                last = getattr(self.engine, "last", None) or {}
+                ms = float(last.get("decode_ms") or 0.0)
+                if n > 8 and ms > 0:
+                    rates[i] = n / (ms / 1000.0)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        _check_cancel(self.cancel_event)
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n_req)]
+        t0 = time.monotonic()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall = time.monotonic() - t0
+        _check_cancel(self.cancel_event)
+        if errors:
+            raise errors[0]
+        if min(counts) <= 8:
+            return 0.0
+        # Prefer engine-reported decode rates when wall-clock is near-instant (unit test fakes);
+        # otherwise use real aggregate tokens / wall time.
+        if wall < 0.005 and all(r > 0 for r in rates):
+            return sum(rates)
+        return sum(counts) / wall if wall > 0 else 0.0
+
+    def prompt_decode_rate(self, ids: list[int], max_new: int = 64) -> tuple[float, float]:
+        """Measure (prompt_tok_s, decode_tok_s) on one prompt (used for Inkling long-context Host-KV & chunk tuning)."""
+        _check_cancel(self.cancel_event)
+        sampling = {"temperature": 0, "strata_checkpoint": False}
+        n = sum(1 for t in self.engine.generate(ids, max_new, sampling,
+                                                self.cancel_event or threading.Event())
+                if t is not None)
+        _check_cancel(self.cancel_event)
+        last = getattr(self.engine, "last", None) or {}
+        p_ms = float(last.get("prompt_ms") or 0.0)
+        p_tok = float(last.get("prompt_read") or (last.get("prompt_tokens") or len(ids)) - (last.get("reused") or 0))
+        d_ms = float(last.get("decode_ms") or 0.0)
+        p_rate = p_tok / (p_ms / 1000.0) if p_ms > 0 and p_tok > 0 else 0.0
+        d_rate = n / (d_ms / 1000.0) if n > 8 and d_ms > 0 else 0.0
+        return p_rate, d_rate
+
+
+def _call_start(start_engine, args: list[str], env: dict[str, str] | None = None):
+    """Invoke `start_engine(args, env)` when `env` is given, keeping 1-arg test factories working."""
+    if not env:
+        return start_engine(args)
+    try:
+        return start_engine(args, env)
+    except TypeError:
+        return start_engine(args)
+
 
 def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=None) -> dict:
-    """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "report": {...}}.
+    """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "env": {...}, "report": {...}}.
     `start_engine(args)` returns a started engine (serve.server.StrataEngine or a stand-in in tests).
     A supplied factory manages its own auxiliary resources."""
     with contextlib.ExitStack() as resources:
@@ -250,14 +414,15 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
                 e = child_env(cfg)
                 e.update(env or {})
                 return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=e)
-        import strata_tokenizer as ST
-        tpath = Path(cfg["tokenizer"])
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        toks = [None] * len(vocab)
-        for t, i in vocab.items():
-            toks[i] = t
-        tok = ST.Tokenizer(toks, (tpath / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                           json.loads((tpath / "token_type.json").read_text()))
+        tok = load_tokenizer(Path(cfg["tokenizer"]))
+        if is_inkling_cfg(cfg):
+            ids_list = [inkling_chat_ids(tok, p) for p in PROMPTS]
+            base_env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items() if v is not None}
+            return measure_inkling(
+                engine_args(cfg), ids_list, start_engine, say,
+                base_env=base_env, long_prompt=doc_prompt(tok, inkling=True),
+                progress=progress, cancel_event=cancel_event,
+            )
         ids_list = [chat_ids(tok, p) for p in PROMPTS]
         if progress is None and cancel_event is None:
             return measure(engine_args(cfg), ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),
@@ -452,6 +617,589 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
             base_rate = statistics.median(by_fork["1"])
         elif by_fork.get("0"):
             base_rate = statistics.median(by_fork["0"])
+    report["sh_stream_chosen"] = env.get(SH_STREAM)
+    # 7. Single-GPU multi-slot batch optimizations (PR #7180): elastic VMM slots, per-window batch PCIe split,
+    # companion batch flags, MTP INT8 KV, graph LRU cap, and shared-prefix coalesced prefill.
+    # Skipped completely on solo (1-slot) configs and layer splits so solo calibration is untouched.
+    batch_arg = arg_value(tuned, "--batch")
+    batch_n = int(batch_arg) if (batch_arg and batch_arg.isdigit()) else int(info.get("batch_slots") or 0)
+    if batch_n >= 2 and not split:
+        conc = min(batch_n, 8)
+        say(f"  Measuring multi-slot batch settings ({conc} concurrent slots, single GPU) ...")
+        _calibrate_flash_batch(
+            start_engine, tuned, env, ids_list, conc, batch_n, say, report,
+            long_prompt=long_prompt, hip=hip, progress=progress, cancel_event=cancel_event,
+        )
+        if report.get("batch_tok_s"):
+            base_rate = report["batch_tok_s"]
+    report["seconds"] = round(time.time() - t0)
+    report["tok_s"] = round(base_rate, 1) if base_rate else None
+    _check_cancel(cancel_event)
+    return {"settings": settings, "env": env, "report": report}
+
+
+def _measure_batch_cand(start_engine, args: list[str], env_ov: dict[str, str], what: str, say, report: dict,
+                        by_batch: dict, by_solo: dict, key, ids_list, concurrency: int,
+                        prompts: list[list[int]] | None = None, max_new: int | None = None, cancel_event=None):
+    """Restart with `(args, env_ov)` and measure both solo and `concurrency`-slot batch rates."""
+    e = restart(lambda a: _call_start(start_engine, a, env_ov), args, what, say, report)
+    if e is None:
+        return
+    try:
+        s = Session(e, ids_list, cancel_event)
+        s.warm_up(1)
+        solo_r = s.rate(max_new=max_new)
+        b1 = s.batch_rate(concurrency, max_new=max_new, prompts=prompts)
+        b2 = s.batch_rate(concurrency, max_new=max_new, prompts=prompts)
+        by_solo[key] = [solo_r]
+        by_batch[key] = [b1, b2]
+        say(f"    {what}: solo {solo_r:.1f} tok/s, {concurrency}x batch {statistics.median(by_batch[key]):.1f} tok/s")
+    except CalibrationCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        why = first_line(exc)
+        say(f"    the engine died while measuring {what}: {why} - this candidate is dropped, "
+            "the earlier results are kept")
+        report.setdefault("failed_starts", {})[what] = why
+    finally:
+        close(e)
+
+
+def _calibrate_flash_batch(start_engine, tuned: list[str], env: dict[str, str], ids_list, conc: int, batch_n: int,
+                           say, report: dict, *, long_prompt=None, hip: bool = False,
+                           progress=None, cancel_event=None) -> None:
+    """PR #7180 single-GPU multi-slot calibration: elastic slots, batch QSA/mixer, batch PCIe split,
+    MTP INT8 KV, CUDA graph LRU limit, and shared-prefix coalesced prefill."""
+    cur_env = dict(env)
+    batch_report: dict = {"concurrency": conc, "batch_slots": batch_n}
+    best_batch_rate = None
+
+    # 7a. On-demand VMM elastic batch slots (CUDA single-GPU with --kv-resident)
+    if not hip and arg_value(tuned, "--kv-resident") is not None:
+        _progress(progress, "batch_elastic_slots", 0, 2)
+        by_b: dict = {}
+        by_s: dict = {}
+        for idx, val in enumerate(("0", "1"), 1):
+            _check_cancel(cancel_event)
+            _measure_batch_cand(start_engine, tuned, {**cur_env, "STRATA_ELASTIC_SLOTS": val},
+                                f"STRATA_ELASTIC_SLOTS={val}", say, report, by_b, by_s, val,
+                                ids_list, conc, cancel_event=cancel_event)
+            _progress(progress, "batch_elastic_slots", idx, 2)
+        batch_report["elastic_slots"] = {"batch": by_b, "solo": by_s}
+        b0 = statistics.median(by_b["0"]) if by_b.get("0") else 0.0
+        b1 = statistics.median(by_b["1"]) if by_b.get("1") else 0.0
+        s0 = statistics.median(by_s["0"]) if by_s.get("0") else 0.0
+        s1 = statistics.median(by_s["1"]) if by_s.get("1") else 0.0
+        batch_wins = b0 > 0 and b1 > b0 * (1.0 + MIN_GAIN) and (s0 <= 0 or s1 >= s0 * 0.98)
+        solo_wins = s0 > 0 and s1 > s0 * (1.0 + MIN_GAIN) and (b0 <= 0 or b1 >= b0 * 0.98)
+        if batch_wins or solo_wins:
+            cur_env["STRATA_ELASTIC_SLOTS"] = "1"
+            env["STRATA_ELASTIC_SLOTS"] = "1"
+            best_batch_rate = b1
+        elif b0 > 0:
+            best_batch_rate = b0
+
+    # 7b. Companion batch optimizations: QSA stream opt + side mixer
+    by_b, by_s = {}, {}
+    for val in ("0", "1"):
+        _check_cancel(cancel_event)
+        ov = {**cur_env, "STRATA_BATCH_QSA_STREAM_OPT": val, "STRATA_BATCH_SIDE_MIXER": val}
+        _measure_batch_cand(start_engine, tuned, ov, f"batch_qsa_side_mixer={val}", say, report,
+                            by_b, by_s, val, ids_list, conc, cancel_event=cancel_event)
+    batch_report["qsa_side_mixer"] = by_b
+    if pick(by_b, "0") == "1":
+        cur_env["STRATA_BATCH_QSA_STREAM_OPT"] = "1"
+        cur_env["STRATA_BATCH_SIDE_MIXER"] = "1"
+        env["STRATA_BATCH_QSA_STREAM_OPT"] = "1"
+        env["STRATA_BATCH_SIDE_MIXER"] = "1"
+        best_batch_rate = statistics.median(by_b["1"])
+
+    # 7c. Per-window batch PCIe split (S >= 2 only, preserves solo fast path)
+    _progress(progress, "batch_pcie_frac", 0, len(BATCH_PCIE_FRACS))
+    by_b, by_s = {}, {}
+    for idx, val in enumerate(BATCH_PCIE_FRACS, 1):
+        _check_cancel(cancel_event)
+        _measure_batch_cand(start_engine, tuned, {**cur_env, "STRATA_BATCH_PCIE_FRAC": val},
+                            f"STRATA_BATCH_PCIE_FRAC={val}", say, report, by_b, by_s, val,
+                            ids_list, conc, cancel_event=cancel_event)
+        _progress(progress, "batch_pcie_frac", idx, len(BATCH_PCIE_FRACS))
+    batch_report["batch_pcie_frac"] = by_b
+    best_bp = pick(by_b, "0.00") if by_b else "0.00"
+    if best_bp != "0.00":
+        cur_env["STRATA_BATCH_PCIE_FRAC"] = best_bp
+        env["STRATA_BATCH_PCIE_FRAC"] = best_bp
+        best_batch_rate = statistics.median(by_b[best_bp])
+
+    # 7d. MTP INT8 KV ring (when --mtp is configured)
+    if arg_value(tuned, "--mtp") is not None:
+        by_b, by_s = {}, {}
+        for val in ("0", "1"):
+            _check_cancel(cancel_event)
+            _measure_batch_cand(start_engine, tuned, {**cur_env, "STRATA_MTP_KV_INT8": val},
+                                f"STRATA_MTP_KV_INT8={val}", say, report, by_b, by_s, val,
+                                ids_list, conc, cancel_event=cancel_event)
+        batch_report["mtp_kv_int8"] = by_b
+        if pick(by_b, "0") == "1":
+            cur_env["STRATA_MTP_KV_INT8"] = "1"
+            env["STRATA_MTP_KV_INT8"] = "1"
+            best_batch_rate = statistics.median(by_b["1"])
+
+    # 7e. CUDA batch graph LRU bound (useful at >= 8 slots to prevent graph VRAM bloat)
+    if not hip and batch_n >= 8:
+        by_b, by_s = {}, {}
+        for val in ("0", "16"):
+            _check_cancel(cancel_event)
+            _measure_batch_cand(start_engine, tuned, {**cur_env, "STRATA_BATCH_GRAPH_LIMIT": val},
+                                f"STRATA_BATCH_GRAPH_LIMIT={val}", say, report, by_b, by_s, val,
+                                ids_list, conc, cancel_event=cancel_event)
+        batch_report["batch_graph_limit"] = by_b
+        if (not by_b.get("0") and by_b.get("16")) or pick(by_b, "0") == "16":
+            cur_env["STRATA_BATCH_GRAPH_LIMIT"] = "16"
+            env["STRATA_BATCH_GRAPH_LIMIT"] = "16"
+            best_batch_rate = statistics.median(by_b["16"])
+
+    # 7f. Shared-prefix coalesced prefill (when >= 4 slots and long_prompt available)
+    if batch_n >= 4 and long_prompt is not None:
+        shared = long_prompt(900, 4096)
+        shared_prompts = [shared + ids_list[i % len(ids_list)] for i in range(conc)]
+        by_b, by_s = {}, {}
+        co_n = str(min(batch_n, 12))
+        for label, ov_extra in (
+            ("off", {"STRATA_COALESCE_PREFILL": "0", "STRATA_PF_FUSED_KERNELS_ONLY": "0"}),
+            ("on", {"STRATA_PF_FUSED_KERNELS_ONLY": "1", "STRATA_COALESCE_PREFILL": co_n,
+                    "STRATA_COALESCE_TOKENS": "32768", "STRATA_COALESCE_MAX_EFF": "2500",
+                    "STRATA_COALESCE_WAIT_MS": "50"}),
+        ):
+            _check_cancel(cancel_event)
+            _measure_batch_cand(start_engine, tuned, {**cur_env, **ov_extra},
+                                f"coalesce_prefill={label}", say, report, by_b, by_s, label,
+                                ids_list, conc, prompts=shared_prompts, cancel_event=cancel_event)
+        batch_report["coalesce_prefill"] = by_b
+        if pick(by_b, "off") == "on":
+            for k, v in (
+                ("STRATA_PF_FUSED_KERNELS_ONLY", "1"),
+                ("STRATA_COALESCE_PREFILL", co_n),
+                ("STRATA_COALESCE_TOKENS", "32768"),
+                ("STRATA_COALESCE_MAX_EFF", "2500"),
+                ("STRATA_COALESCE_WAIT_MS", "50"),
+            ):
+                cur_env[k] = v
+                env[k] = v
+
+    report["batch"] = batch_report
+    if best_batch_rate:
+        report["batch_tok_s"] = round(best_batch_rate, 1)
+
+
+def _inkling_host_thread_candidates(host_cpus: int) -> list[int]:
+    """Candidate CPU thread counts for Inkling Host-KV AVX2 attention (including >16 cores on EPYC/Xeon)."""
+    cap = max(4, min(32, int(host_cpus)))
+    raw = [8, 12, 16, round(cap * 3 / 4), cap]
+    out: list[int] = []
+    for n in raw:
+        if 4 <= n <= cap and n not in out:
+            out.append(n)
+    return sorted(out)
+
+
+def _measure_inkling_cand(start_engine, args: list[str], env_ov: dict[str, str], what: str, say, report: dict,
+                          by: dict, key, ids_list, *, long_ids: list[int] | None = None,
+                          metric_kind: str = "decode", max_new: int | None = None, cancel_event=None):
+    """Restart Inkling with `(args, env_ov)` and measure short decode, long-context decode, or prompt speed."""
+    e = restart(lambda a: _call_start(start_engine, a, env_ov), args, what, say, report)
+    if e is None:
+        return
+    try:
+        s = Session(e, ids_list, cancel_event)
+        s.warm_up(1)
+        if metric_kind == "long_decode" and long_ids is not None:
+            _p1, d1 = s.prompt_decode_rate(long_ids, max_new=max_new or 64)
+            _p2, d2 = s.prompt_decode_rate(long_ids, max_new=max_new or 64)
+            vals = [v for v in (d1, d2) if v > 0]
+            if vals:
+                by[key] = vals
+                say(f"    {what} (long-ctx decode): {statistics.median(vals):.1f} tok/s")
+        elif metric_kind == "prompt" and long_ids is not None:
+            p1, d1 = s.prompt_decode_rate(long_ids, max_new=16)
+            p2, d2 = s.prompt_decode_rate(long_ids, max_new=16)
+            vals = [v for v in (p1, p2) if v > 0]
+            if vals:
+                by[key] = vals
+                say(f"    {what} (prompt): {statistics.median(vals):.1f} tok/s (decode {max(d1, d2):.1f})")
+        else:
+            by[key] = [s.rate(max_new=max_new), s.rate(max_new=max_new)]
+            say(f"    {what}: {statistics.median(by[key]):.1f} tok/s")
+    except CalibrationCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        why = first_line(exc)
+        say(f"    the engine died while measuring {what}: {why} - this candidate is dropped, "
+            "the earlier results are kept")
+        report.setdefault("failed_starts", {})[what] = why
+    finally:
+        close(e)
+
+
+def measure_inkling(base_args: list[str], ids_list, start_engine, say=print, *,
+                    base_env: dict[str, str] | None = None, long_prompt=None,
+                    host_cpus: int | None = None, progress=None, cancel_event=None) -> dict:
+    """Thorough calibration for Inkling-2-Mini (feat/inkling-dflash2):
+    - --kv bf16c lossless BF16 exponent-packed KV cache (+69% VRAM pool)
+    - DFlash2 speculative drafter governor (adaptive vs fixed, cost, max_draft, mode, verify_fast_x)
+    - Hybrid cold-expert lane, PCIe share, CPU threads, and adaptive expert tier
+    - Long-context Host-KV: TideCache PCIe/CPU split (STRATA_INK_TIDE_GPU_PCT), AVX2 threads, FreeKV Top-K/Tau
+    - Prefill chunk size (--chunk) and GGUF Tensor Core threshold (STRATA_INK_GGUF_TC)
+    - Final interleaved confirmation against the baseline.
+    """
+    t0 = time.time()
+    report: dict = {"family": "inkling-2-mini"}
+    settings: dict[str, str] = {}
+    env: dict[str, str] = {}
+    cur_args = list(base_args)
+    cur_env = dict(base_env or {})
+    cpus = int(host_cpus or os.cpu_count() or 16)
+
+    _check_cancel(cancel_event)
+    _progress(progress, "loading", 0, 1)
+    say("  Loading Inkling-2-Mini for baseline measurement ...")
+    eng = _call_start(start_engine, cur_args, cur_env)
+    try:
+        info = dict(getattr(eng, "info", {}) or {})
+        s = Session(eng, ids_list, cancel_event)
+        s.warm_up(1)
+        base_short = [s.rate(), s.rate()]
+        _progress(progress, "loading", 1, 1)
+    finally:
+        close(eng)
+
+    max_ctx_raw = arg_value(cur_args, "--max-context")
+    max_ctx = int(max_ctx_raw) if (max_ctx_raw and max_ctx_raw.isdigit()) else int(info.get("max_context") or 32768)
+    kv_cur = (arg_value(cur_args, "--kv") or "fp16").lower()
+    kv_vram_tok = int(info.get("inkling_kv_vram_tokens") or 0)
+    host_experts = int(info.get("inkling_host_experts") or 0)
+    has_dflash2 = bool(cur_env.get("STRATA_INK_DFLASH_PACK") or info.get("inkling_dflash2"))
+    spec_kv_on = cur_env.get("STRATA_INK_SPEC_KV") == "1"
+    is_gguf = any(str(a).lower().endswith(".gguf") for a in cur_args)
+
+    long_ids = None
+    if long_prompt is not None and max_ctx >= 131072:
+        # Fill past the VRAM KV pool so Host-KV slabs + TideCache / FreeKV genuinely engage!
+        target_ctx = min(max_ctx - 1024, max(kv_vram_tok + 32768, 131072))
+        if target_ctx >= 32768:
+            long_ids = long_prompt(100, target_ctx)
+            report["long_context_tokens"] = target_ctx
+
+    base_rate = statistics.median(base_short) if base_short else 0.0
+    report["default"] = {
+        "kv": kv_cur, "max_context": max_ctx, "host_experts": host_experts,
+        "dflash2": has_dflash2, "spec_kv": spec_kv_on, "short_tok_s": base_short,
+    }
+    say(f"  Baseline Inkling-2-Mini decode: {base_rate:.1f} tok/s (kv={kv_cur}, ctx={max_ctx}, host_experts={host_experts}, dflash2={has_dflash2})")
+
+    # Stage 1: --kv bf16c lossless exponent-packed KV cache
+    if kv_cur != "bf16c" and (max_ctx > 32768 or int(arg_value(cur_args, "--parallel") or 1) >= 2):
+        _progress(progress, "inkling_kv", 0, 2)
+        by_kv: dict = {}
+        mk = "long_decode" if long_ids is not None else "decode"
+        for idx, kfmt in enumerate((kv_cur, "bf16c"), 1):
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, with_arg(cur_args, "--kv", kfmt), cur_env,
+                                  f"--kv {kfmt}", say, report, by_kv, kfmt, ids_list,
+                                  long_ids=long_ids, metric_kind=mk, cancel_event=cancel_event)
+            _progress(progress, "inkling_kv", idx, 2)
+        report["kv"] = by_kv
+        if pick(by_kv, kv_cur) == "bf16c":
+            settings["--kv"] = "bf16c"
+            cur_args = with_arg(cur_args, "--kv", "bf16c")
+            kv_cur = "bf16c"
+
+    # Stage 2: DFlash2 speculative drafter governor & mode
+    if has_dflash2:
+        # 2a. Adaptive vs fixed draft length
+        by_df_gov: dict = {}
+        cur_fixed = cur_env.get("STRATA_INK_DFLASH_FIXED", "0")
+        _progress(progress, "inkling_dflash2", 0, 2)
+        for idx, (label, ov) in enumerate((
+            ("fixed", {**cur_env, "STRATA_INK_DFLASH_FIXED": "1"}),
+            ("adaptive", {**cur_env, "STRATA_INK_DFLASH_FIXED": "0", "STRATA_INK_SPEC": "adapt"}),
+        ), 1):
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, cur_args, ov, f"DFlash2 {label}", say, report,
+                                  by_df_gov, label, ids_list, cancel_event=cancel_event)
+            _progress(progress, "inkling_dflash2", idx, 2)
+        report["dflash2_governor"] = by_df_gov
+        dflt_gov = "fixed" if cur_fixed == "1" else "adaptive"
+        win_gov = pick(by_df_gov, dflt_gov)
+        if win_gov != dflt_gov:
+            if win_gov == "adaptive":
+                cur_env["STRATA_INK_DFLASH_FIXED"] = "0"
+                cur_env["STRATA_INK_SPEC"] = "adapt"
+                env["STRATA_INK_DFLASH_FIXED"] = "0"
+                env["STRATA_INK_SPEC"] = "adapt"
+            else:
+                cur_env["STRATA_INK_DFLASH_FIXED"] = "1"
+                env["STRATA_INK_DFLASH_FIXED"] = "1"
+
+        # 2b. Adaptive draft cost sweep (when adaptive is active)
+        if cur_env.get("STRATA_INK_DFLASH_FIXED", "0") != "1":
+            dflt_cost = cur_env.get("STRATA_INK_DFLASH_COST", "2.5")
+            costs = sorted(set(INK_DFLASH_COSTS) | {dflt_cost}, key=float)
+            by_cost: dict = {}
+            for cval in costs:
+                _check_cancel(cancel_event)
+                _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_DFLASH_FIXED": "0", "STRATA_INK_DFLASH_COST": cval},
+                                      f"STRATA_INK_DFLASH_COST={cval}", say, report, by_cost, cval,
+                                      ids_list, cancel_event=cancel_event)
+            report["dflash2_cost"] = by_cost
+            best_cost = pick(by_cost, dflt_cost)
+            if best_cost != dflt_cost:
+                cur_env["STRATA_INK_DFLASH_COST"] = best_cost
+                env["STRATA_INK_DFLASH_COST"] = best_cost
+
+        # 2c. Max draft cap sweep
+        dflt_md = cur_env.get("STRATA_INK_DFLASH_MAX_DRAFT", "7")
+        by_md: dict = {}
+        for md in INK_DFLASH_MAX_DRAFTS:
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_DFLASH_MAX_DRAFT": md},
+                                  f"STRATA_INK_DFLASH_MAX_DRAFT={md}", say, report, by_md, md,
+                                  ids_list, cancel_event=cancel_event)
+        report["dflash2_max_draft"] = by_md
+        best_md = pick(by_md, dflt_md)
+        if best_md != dflt_md:
+            cur_env["STRATA_INK_DFLASH_MAX_DRAFT"] = best_md
+            env["STRATA_INK_DFLASH_MAX_DRAFT"] = best_md
+
+        # 2d. DFlash2 execution mode (hybrid / gpu / stream)
+        dflt_mode = (cur_env.get("STRATA_INK_DFLASH_MODE") or "hybrid").lower()
+        by_mode: dict = {}
+        for mode in INK_DFLASH_MODES:
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_DFLASH_MODE": mode},
+                                  f"STRATA_INK_DFLASH_MODE={mode}", say, report, by_mode, mode,
+                                  ids_list, cancel_event=cancel_event)
+        report["dflash2_mode"] = by_mode
+        best_mode = pick(by_mode, dflt_mode)
+        if best_mode != dflt_mode:
+            cur_env["STRATA_INK_DFLASH_MODE"] = best_mode
+            env["STRATA_INK_DFLASH_MODE"] = best_mode
+
+        # 2e. Fast verify projection path
+        dflt_vfx = "1" if cur_env.get("STRATA_INK_VERIFY_FAST_X") == "1" else "0"
+        by_vfx: dict = {}
+        for val in ("0", "1"):
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_VERIFY_FAST_X": val},
+                                  f"STRATA_INK_VERIFY_FAST_X={val}", say, report, by_vfx, val,
+                                  ids_list, cancel_event=cancel_event)
+        report["verify_fast_x"] = by_vfx
+        best_vfx = pick(by_vfx, dflt_vfx)
+        if best_vfx != dflt_vfx:
+            cur_env["STRATA_INK_VERIFY_FAST_X"] = best_vfx
+            env["STRATA_INK_VERIFY_FAST_X"] = best_vfx
+
+    # Stage 3: Hybrid cold-expert tuning (when experts spill into host RAM, e.g. SQ-20 on 24 GB)
+    if host_experts > 0:
+        _progress(progress, "inkling_hybrid_experts", 0, 4)
+        # 3a. Cold expert lane (CPU vs GPU copy-in)
+        by_lane: dict = {}
+        for val in ("0", "1"):
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_EXACT": val},
+                                  f"STRATA_INK_EXACT={val}", say, report, by_lane, val,
+                                  ids_list, cancel_event=cancel_event)
+        report["cold_lane"] = by_lane
+        dflt_lane = "1" if cur_env.get("STRATA_INK_EXACT") == "1" else "0"
+        best_lane = pick(by_lane, dflt_lane)
+        if best_lane != dflt_lane:
+            cur_env["STRATA_INK_EXACT"] = best_lane
+            env["STRATA_INK_EXACT"] = best_lane
+        _progress(progress, "inkling_hybrid_experts", 1, 4)
+
+        # 3b. Cold expert PCIe vs CPU share
+        by_share: dict = {}
+        dflt_share = cur_env.get("STRATA_INK_DEC_PCIE_SHARE", "0.0")
+        shares = sorted(set(INK_DEC_PCIE_SHARES) | {dflt_share}, key=float)
+        for sh in shares:
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_DEC_PCIE_SHARE": sh},
+                                  f"STRATA_INK_DEC_PCIE_SHARE={sh}", say, report, by_share, sh,
+                                  ids_list, cancel_event=cancel_event)
+        report["dec_pcie_share"] = by_share
+        best_sh = pick(by_share, dflt_share)
+        if best_sh != dflt_share:
+            cur_env["STRATA_INK_DEC_PCIE_SHARE"] = best_sh
+            env["STRATA_INK_DEC_PCIE_SHARE"] = best_sh
+        _progress(progress, "inkling_hybrid_experts", 2, 4)
+
+        # 3c. CPU expert worker thread count
+        t_cands = worker_candidates(cpus)
+        if len(t_cands) > 1:
+            by_thr: dict = {}
+            for nt in t_cands:
+                _check_cancel(cancel_event)
+                _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_THREADS": str(nt)},
+                                      f"STRATA_INK_THREADS={nt}", say, report, by_thr, nt,
+                                      ids_list, cancel_event=cancel_event)
+            report["ink_threads"] = {str(k): v for k, v in by_thr.items()}
+            best_nt = pick(by_thr, cpus)
+            if best_nt != cpus:
+                cur_env["STRATA_INK_THREADS"] = str(best_nt)
+                env["STRATA_INK_THREADS"] = str(best_nt)
+        _progress(progress, "inkling_hybrid_experts", 3, 4)
+
+        # 3d. Adaptive expert tier cadence
+        by_tier: dict = {}
+        for tc in INK_TIER_CANDIDATES:
+            _check_cancel(cancel_event)
+            key = "default" if tc is None else "/".join(tc)
+            ov = dict(cur_env)
+            if tc is None:
+                ov.pop("STRATA_INK_TIER_ROWS", None)
+                ov.pop("STRATA_INK_TIER_SWAPS", None)
+            else:
+                ov["STRATA_INK_TIER_ROWS"] = tc[0]
+                ov["STRATA_INK_TIER_SWAPS"] = tc[1]
+            _measure_inkling_cand(start_engine, cur_args, ov, f"ink_tier={key}", say, report,
+                                  by_tier, key, ids_list, max_new=TIER_MAX_NEW, cancel_event=cancel_event)
+        report["ink_tier"] = by_tier
+        best_tier = pick(by_tier, "default")
+        if best_tier != "default":
+            rows_v, swaps_v = best_tier.split("/")
+            cur_env["STRATA_INK_TIER_ROWS"] = rows_v
+            cur_env["STRATA_INK_TIER_SWAPS"] = swaps_v
+            env["STRATA_INK_TIER_ROWS"] = rows_v
+            env["STRATA_INK_TIER_SWAPS"] = swaps_v
+        _progress(progress, "inkling_hybrid_experts", 4, 4)
+
+    # Stage 4: Long-context Host-KV (TideCache PCIe/CPU split, AVX2 threads, FreeKV Top-K/Tau)
+    if long_ids is not None and kv_cur in ("fp16", "bf16c"):
+        if not spec_kv_on:
+            # 4a. TideCache PCIe DMA vs CPU AVX2 split (replaces hardcoded 192.168.7.90 split with measured optimum!)
+            _progress(progress, "inkling_tide_split", 0, len(INK_TIDE_GPU_PCTS))
+            dflt_pct = cur_env.get("STRATA_INK_TIDE_GPU_PCT", "42")
+            pcts = sorted(set(INK_TIDE_GPU_PCTS) | {dflt_pct}, key=int)
+            by_pct: dict = {}
+            for idx, pct in enumerate(pcts, 1):
+                _check_cancel(cancel_event)
+                _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_TIDE_GPU_PCT": pct},
+                                      f"STRATA_INK_TIDE_GPU_PCT={pct}", say, report, by_pct, pct,
+                                      ids_list, long_ids=long_ids, metric_kind="long_decode", cancel_event=cancel_event)
+                _progress(progress, "inkling_tide_split", idx, len(pcts))
+            report["tide_gpu_pct"] = by_pct
+            best_pct = pick(by_pct, dflt_pct)
+            if best_pct != dflt_pct:
+                cur_env["STRATA_INK_TIDE_GPU_PCT"] = best_pct
+                env["STRATA_INK_TIDE_GPU_PCT"] = best_pct
+        else:
+            # 4c. FreeKV sparse long-context Top-K and cosine threshold (when user already enabled STRATA_INK_SPEC_KV=1)
+            dflt_top = cur_env.get("STRATA_INK_SPEC_KV_TOP", "36")
+            by_top: dict = {}
+            for top_v in INK_SPEC_KV_TOPS:
+                _check_cancel(cancel_event)
+                _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_SPEC_KV_TOP": top_v},
+                                      f"STRATA_INK_SPEC_KV_TOP={top_v}", say, report, by_top, top_v,
+                                      ids_list, long_ids=long_ids, metric_kind="long_decode", cancel_event=cancel_event)
+            report["spec_kv_top"] = by_top
+            best_top = pick(by_top, dflt_top)
+            if best_top != dflt_top:
+                cur_env["STRATA_INK_SPEC_KV_TOP"] = best_top
+                env["STRATA_INK_SPEC_KV_TOP"] = best_top
+
+            dflt_tau = cur_env.get("STRATA_INK_SPEC_KV_TAU", "0.78")
+            by_tau: dict = {}
+            for tau_v in INK_SPEC_KV_TAUS:
+                _check_cancel(cancel_event)
+                _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_SPEC_KV_TAU": tau_v},
+                                      f"STRATA_INK_SPEC_KV_TAU={tau_v}", say, report, by_tau, tau_v,
+                                      ids_list, long_ids=long_ids, metric_kind="long_decode", cancel_event=cancel_event)
+            report["spec_kv_tau"] = by_tau
+            best_tau = pick(by_tau, dflt_tau)
+            if best_tau != dflt_tau:
+                cur_env["STRATA_INK_SPEC_KV_TAU"] = best_tau
+                env["STRATA_INK_SPEC_KV_TAU"] = best_tau
+
+        # 4b. Host-KV AVX2 CPU threads (unlocks >16 cores on EPYC / Xeon!)
+        h_cands = _inkling_host_thread_candidates(cpus)
+        if len(h_cands) > 1:
+            dflt_ht = int(cur_env.get("STRATA_INK_HOST_KV_THREADS") or min(cpus, 16))
+            if dflt_ht not in h_cands:
+                h_cands = sorted(set(h_cands) | {dflt_ht})
+            by_ht: dict = {}
+            for ht in h_cands:
+                _check_cancel(cancel_event)
+                _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_HOST_KV_THREADS": str(ht)},
+                                      f"STRATA_INK_HOST_KV_THREADS={ht}", say, report, by_ht, ht,
+                                      ids_list, long_ids=long_ids, metric_kind="long_decode", cancel_event=cancel_event)
+            report["host_kv_threads"] = {str(k): v for k, v in by_ht.items()}
+            best_ht = pick(by_ht, dflt_ht)
+            if best_ht != dflt_ht:
+                cur_env["STRATA_INK_HOST_KV_THREADS"] = str(best_ht)
+                env["STRATA_INK_HOST_KV_THREADS"] = str(best_ht)
+
+    # Stage 5: Prefill chunk size (--chunk) and GGUF Tensor Core threshold
+    if long_prompt is not None:
+        pf_ids = long_prompt(200, 8192)
+        dflt_ch = arg_value(cur_args, "--chunk") or "2048"
+        chunks = sorted(set(INK_CHUNKS) | {dflt_ch}, key=int)
+        by_ch: dict = {}
+        for ch in chunks:
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, with_arg(cur_args, "--chunk", ch), cur_env,
+                                  f"--chunk {ch}", say, report, by_ch, ch,
+                                  ids_list, long_ids=pf_ids, metric_kind="prompt", cancel_event=cancel_event)
+        report["chunk"] = by_ch
+        best_ch = pick(by_ch, dflt_ch)
+        if best_ch != dflt_ch:
+            settings["--chunk"] = best_ch
+            cur_args = with_arg(cur_args, "--chunk", best_ch)
+
+    if is_gguf:
+        dflt_tc = cur_env.get("STRATA_INK_GGUF_TC", "24")
+        by_tc: dict = {}
+        for tc in INK_GGUF_TCS:
+            _check_cancel(cancel_event)
+            _measure_inkling_cand(start_engine, cur_args, {**cur_env, "STRATA_INK_GGUF_TC": tc},
+                                  f"STRATA_INK_GGUF_TC={tc}", say, report, by_tc, tc,
+                                  ids_list, cancel_event=cancel_event)
+        report["gguf_tc"] = by_tc
+        best_tc = pick(by_tc, dflt_tc)
+        if best_tc != dflt_tc:
+            cur_env["STRATA_INK_GGUF_TC"] = best_tc
+            env["STRATA_INK_GGUF_TC"] = best_tc
+
+    # Stage 6: Final interleaved confirmation against original baseline
+    if settings or env:
+        confirm: dict = {"default": [], "tuned": []}
+        _progress(progress, "confirmation", 0, SWEEP_ROUNDS * 2)
+        mk_final = "long_decode" if (long_ids is not None and any(k in env for k in (
+            "STRATA_INK_TIDE_GPU_PCT", "STRATA_INK_HOST_KV_THREADS", "STRATA_INK_SPEC_KV_TOP", "STRATA_INK_SPEC_KV_TAU"
+        )) or settings.get("--kv") == "bf16c") else "decode"
+        done_c = 0
+        for r in range(SWEEP_ROUNDS):
+            for who in (("default", "tuned") if r % 2 == 0 else ("tuned", "default")):
+                _check_cancel(cancel_event)
+                a_run = base_args if who == "default" else cur_args
+                e_run = dict(base_env or {}) if who == "default" else cur_env
+                tmp: dict = {}
+                _measure_inkling_cand(start_engine, a_run, e_run, f"confirm {who} r{r + 1}", say, report,
+                                      tmp, who, ids_list, long_ids=long_ids if mk_final == "long_decode" else None,
+                                      metric_kind=mk_final, cancel_event=cancel_event)
+                if tmp.get(who):
+                    confirm[who].append(statistics.median(tmp[who]))
+                done_c += 1
+                _progress(progress, "confirmation", done_c, SWEEP_ROUNDS * 2)
+        report["confirm"] = confirm
+        if pick(confirm, "default") != "tuned" and list(settings.keys()) != ["--chunk"]:
+            # If the decode-oriented changes did not hold up in interleaved confirmation, revert them
+            if "--chunk" in settings:
+                settings = {"--chunk": settings["--chunk"]}
+            else:
+                settings = {}
+            env = {}
+        elif confirm.get("tuned"):
+            base_rate = statistics.median(confirm["tuned"])
+
     report["seconds"] = round(time.time() - t0)
     report["tok_s"] = round(base_rate, 1) if base_rate else None
     _check_cancel(cancel_event)
@@ -522,17 +1270,21 @@ DEFAULTS = {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None, 
             "--adapt-every": None, "--adapt-swaps": None, "--adapt-decay": None, "--prefill-pipe": None}
 
 
-def apply(args: list[str], settings: dict) -> list[str]:
+def apply(args: list[str], settings: dict, *, inkling: bool = False) -> list[str]:
     """`args` with the calibrated settings; a setting the calibration did not change goes back to the product
     default (setup's --spec-min-p 0.5, the engine's own PCIe share and worker count), so an older calibration's
-    values never linger."""
+    values never linger. For Inkling configs (`inkling=True`), Qwen-only flags are never injected."""
     out = list(args)
-    for flag, default in DEFAULTS.items():
-        out = with_arg(out, flag, settings.get(flag, default))
+    if not inkling:
+        for flag, default in DEFAULTS.items():
+            out = with_arg(out, flag, settings.get(flag, default))
+    for flag, val in settings.items():
+        if inkling or flag not in DEFAULTS:
+            out = with_arg(out, flag, val)
     return out
 
 
-ENV_KEYS = (SH_STREAM,)
+ENV_KEYS = (SH_STREAM, *BATCH_ENV_KEYS, *INK_ENV_KEYS)
 
 
 def apply_env(env: dict | None, calibrated: dict | None) -> dict:

@@ -318,13 +318,9 @@ def auto(a: argparse.Namespace) -> int:
     except Exception as e:  # noqa: BLE001
         if _is_hy4_target_name(getattr(a, "target", "")):
             return _fail(HY4_NO_TUNING, 2, machine)
-        if _is_inkling_target_name(getattr(a, "target", "")):
-            return _fail(INKLING_NO_TUNING, 2, machine)
         return _fail(str(e), getattr(e, "exit_code", 2), machine)
     if hy4_kind.is_hy4(cfg) or _is_hy4_target_name(getattr(a, "target", "")):
         return _fail(HY4_NO_TUNING, 2, machine)
-    if inkling_kind.is_inkling(cfg) or _is_inkling_target_name(getattr(a, "target", "")):
-        return _fail(INKLING_NO_TUNING, 2, machine)
     if not 0 <= a.leave_ram <= 50:
         return _fail("--leave-ram is a percentage from 0 to 50", 2, machine)
     if a.leave_ram and goal == "speed":

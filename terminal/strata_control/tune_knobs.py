@@ -121,6 +121,118 @@ ARMS: tuple[Arm, ...] = (
         dynamic={"--pool-workers": "workers-1"}, needs=("hybrid_cpu",), deep_only=True),
     Arm("kv_grow", "Allocate the conversation memory as it grows", "exact", {"--kv-grow": True},
         classes=("B", "C"), backends=("cuda", "hip", "sycl"), deep_only=True),
+    # --- flash-next multi-slot / batch (PR #7180): active only when serving >=2 concurrent slots ----------------------------
+    Arm("elastic_slots", "Borrow batch slot VRAM on demand from the expert cache (0% solo penalty)", "exact", {},
+        {"STRATA_ELASTIC_SLOTS": "1"}, classes=("A", "B", "C"), backends=("cuda",),
+        needs=("one_gpu", "batch_mode", "kv_streaming")),
+    Arm("batch_qsa_side_mixer", "Batched QSA stream optimization and side mixer", "exact", {},
+        {"STRATA_BATCH_QSA_STREAM_OPT": "1", "STRATA_BATCH_SIDE_MIXER": "1"},
+        classes=("A", "B", "C"), backends=("cuda", "hip"), needs=("batch_mode",)),
+    Arm("batch_pcie_035", "Split cold batch experts across PCIe and CPU (35% PCIe)", "placement", {},
+        {"STRATA_BATCH_PCIE_FRAC": "0.35"}, classes=("A", "B", "C"), backends=("cuda", "hip"),
+        needs=("one_gpu", "batch_mode")),
+    Arm("batch_pcie_020", "Split cold batch experts across PCIe and CPU (20% PCIe)", "placement", {},
+        {"STRATA_BATCH_PCIE_FRAC": "0.20"}, classes=("A", "B", "C"), backends=("cuda", "hip"),
+        needs=("one_gpu", "batch_mode")),
+    Arm("batch_pcie_055", "Split cold batch experts across PCIe and CPU (55% PCIe)", "placement", {},
+        {"STRATA_BATCH_PCIE_FRAC": "0.55"}, classes=("A", "B", "C"), backends=("cuda", "hip"),
+        needs=("one_gpu", "batch_mode"), deep_only=True),
+    Arm("batch_graph_limit_16", "Cap captured batch CUDA graphs (LRU 16, saves VRAM at 8+ slots)", "exact", {},
+        {"STRATA_BATCH_GRAPH_LIMIT": "16"}, classes=("B", "C"), backends=("cuda",),
+        needs=("batch_ge_8",)),
+    Arm("mtp_kv_int8", "INT8 KV cache for the MTP draft ring", "placement", {},
+        {"STRATA_MTP_KV_INT8": "1"}, classes=("A", "B", "C"), backends=("cuda", "hip"),
+        needs=("batch_mode", "has_mtp")),
+    Arm("coalesce_prefill", "Coalesced shared-prefix multi-prompt co-read (fused kernels)", "exact", {},
+        {"STRATA_PF_FUSED_KERNELS_ONLY": "1", "STRATA_COALESCE_PREFILL": "8",
+         "STRATA_COALESCE_TOKENS": "32768", "STRATA_COALESCE_MAX_EFF": "2500", "STRATA_COALESCE_WAIT_MS": "50"},
+        classes=("B", "C"), backends=("cuda", "hip"), needs=("one_gpu", "batch_ge_4"), metric="prompt"),
+    Arm("adapt_overlap", "Overlap adaptive expert swaps with batch decode", "nonrepeatable", {},
+        {"STRATA_ADAPT_OVERLAP": "1"}, classes=("A", "B", "C"), backends=("cuda",),
+        needs=("batch_mode",), deep_only=True),
+    Arm("batch_mtp_wide", "Wide batch-MTP verify window on one GPU", "exact", {},
+        {"STRATA_BATCH_MTP_WIDE": "1"}, classes=("B", "C"), backends=("cuda",),
+        needs=("one_gpu", "batch_mtp"), deep_only=True),
+    # --- Inkling-2-Mini (class I): 1M paged KV, BF16C, TideCache, FreeKV, DFlash2, hybrid cold experts ----------------------
+    Arm("ink_kv_bf16c", "Lossless BF16 exponent-packed KV cache (+69% VRAM KV pool)", "placement",
+        {"--kv": "bf16c"}, {}, families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("ink_paged_kv",)),
+    Arm("ink_df2_adaptive", "Adaptive DFlash2 draft-length governor (instead of fixed 7 drafts)", "exact", {},
+        {"STRATA_INK_DFLASH_FIXED": "0", "STRATA_INK_SPEC": "adapt"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("ink_dflash2",)),
+    Arm("ink_df2_cost_15", "More aggressive DFlash2 adaptive draft cost (1.5)", "exact", {},
+        {"STRATA_INK_DFLASH_FIXED": "0", "STRATA_INK_DFLASH_COST": "1.5"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("ink_dflash2",)),
+    Arm("ink_df2_cost_40", "Conservative DFlash2 adaptive draft cost (4.0)", "exact", {},
+        {"STRATA_INK_DFLASH_FIXED": "0", "STRATA_INK_DFLASH_COST": "4.0"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("ink_dflash2",), deep_only=True),
+    Arm("ink_df2_max_draft_5", "Cap DFlash2 speculative window at 5 draft tokens", "exact", {},
+        {"STRATA_INK_DFLASH_MAX_DRAFT": "5"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("ink_dflash2",), deep_only=True),
+    Arm("ink_df2_mode_gpu", "Run DFlash2 selector on GPU (when VRAM allows)", "exact", {},
+        {"STRATA_INK_DFLASH_MODE": "gpu"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("ink_dflash2", "vram_ge_24g"), deep_only=True),
+    Arm("ink_df2_mode_stream", "Stream DFlash2 backbone over PCIe to save VRAM for KV/experts", "exact", {},
+        {"STRATA_INK_DFLASH_MODE": "stream"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("ink_dflash2",), deep_only=True),
+    Arm("ink_verify_fast_x", "Fast batched verify projection path for DFlash2", "placement", {},
+        {"STRATA_INK_VERIFY_FAST_X": "1"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("ink_dflash2",)),
+    Arm("ink_tide_gpu_pct_25", "TideCache host-KV split: 25% PCIe DMA / 75% CPU AVX2", "exact", {},
+        {"STRATA_INK_TIDE_GPU_PCT": "25"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("one_gpu", "ink_host_kv", "ink_bf16c_or_fp16"), metric="long_decode"),
+    Arm("ink_tide_gpu_pct_60", "TideCache host-KV split: 60% PCIe DMA / 40% CPU AVX2", "exact", {},
+        {"STRATA_INK_TIDE_GPU_PCT": "60"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("one_gpu", "ink_host_kv", "ink_bf16c_or_fp16"), metric="long_decode"),
+    Arm("ink_tide_gpu_pct_80", "TideCache host-KV split: 80% PCIe DMA / 20% CPU AVX2", "exact", {},
+        {"STRATA_INK_TIDE_GPU_PCT": "80"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("one_gpu", "ink_host_kv", "ink_bf16c_or_fp16"), metric="long_decode", deep_only=True),
+    Arm("ink_host_kv_threads", "Use all CPU cores for Host-KV AVX2 attention (above default 16)", "exact", {}, {},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        dynamic={"STRATA_INK_HOST_KV_THREADS": "ink_host_threads"},
+        needs=("one_gpu", "ink_host_kv", "ink_bf16c_or_fp16"), metric="long_decode"),
+    Arm("ink_spec_kv_top_24", "FreeKV sparse long-context Top-24 blocks (less PCIe DMA)", "placement", {},
+        {"STRATA_INK_SPEC_KV_TOP": "24"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("one_gpu", "ink_host_kv", "ink_spec_kv"), metric="long_decode"),
+    Arm("ink_spec_kv_top_48", "FreeKV sparse long-context Top-48 blocks (wider recall)", "placement", {},
+        {"STRATA_INK_SPEC_KV_TOP": "48"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("one_gpu", "ink_host_kv", "ink_spec_kv"), metric="long_decode", deep_only=True),
+    Arm("ink_spec_kv_tau_72", "FreeKV cosine prefetch threshold 0.72 (higher prefetch hit rate)", "placement", {},
+        {"STRATA_INK_SPEC_KV_TAU": "0.72"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("one_gpu", "ink_host_kv", "ink_spec_kv"), metric="long_decode", deep_only=True),
+    Arm("ink_spec_kv_tau_85", "FreeKV cosine prefetch threshold 0.85 (stricter refresh)", "placement", {},
+        {"STRATA_INK_SPEC_KV_TAU": "0.85"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",),
+        needs=("one_gpu", "ink_host_kv", "ink_spec_kv"), metric="long_decode", deep_only=True),
+    Arm("ink_exact_lane_gpu", "Copy cold Inkling experts onto GPU instead of CPU lane", "placement", {},
+        {"STRATA_INK_EXACT": "1"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("hybrid_experts",)),
+    Arm("ink_dec_pcie_0", "Run all cold Inkling experts on CPU (0% PCIe share)", "placement", {},
+        {"STRATA_INK_DEC_PCIE_SHARE": "0.0"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("hybrid_experts",)),
+    Arm("ink_dec_pcie_05", "Split cold Inkling experts 50/50 across PCIe and CPU", "placement", {},
+        {"STRATA_INK_DEC_PCIE_SHARE": "0.5"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("hybrid_experts",)),
+    Arm("ink_dec_pcie_1", "Stream all cold Inkling experts over PCIe (100% PCIe share)", "placement", {},
+        {"STRATA_INK_DEC_PCIE_SHARE": "1.0"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("hybrid_experts",), deep_only=True),
+    Arm("ink_tier_fast", "Faster Inkling adaptive expert tier rebalancing (every 2 rows, 32 swaps)", "placement", {},
+        {"STRATA_INK_TIER_ROWS": "2", "STRATA_INK_TIER_SWAPS": "32"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("hybrid_experts",), deep_only=True),
+    Arm("ink_chunk_4096", "Larger Inkling prefill chunks (4096 tokens)", "exact", {"--chunk": 4096}, {},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), goals=("coding", "speed"),
+        needs=("vram_ge_24g", "discrete_gpu"), metric="prompt", deep_only=True),
+    Arm("ink_gguf_tc_16", "Lower INT8 Tensor Core threshold for GGUF MoE (16 rows)", "placement", {},
+        {"STRATA_INK_GGUF_TC": "16"},
+        families=("inkling-2-mini",), backends=("cuda",), classes=("I",), needs=("ink_gguf",), deep_only=True),
 )
 
 #: The per-request settings (3.1, 4.1). They need no restart, so every one is tried before any restart (5).
@@ -149,6 +261,8 @@ BOUNDS: dict[str, dict[str, Any]] = {
     "--host-core": {"choices": ("first", "last")},
     "--kv-resident": {"choices": (32768, 49152, 65536)},
     "--prefill": {"choices": ("auto", "auto:16384", "auto:32768", 2048, 4096)},
+    "--chunk": {"choices": (256, 512, 1024, 2048, 4096)},
+    "--kv": {"choices": ("auto", "fp16", "bf16c", "fp8", "int8", "k8v8", "k8v4", "q4_0")},
 }
 
 #: The never-pick list (4.5), as rows: ``flag`` (or ``env``), a condition on the machine, the value test and the reason
@@ -187,6 +301,22 @@ ANSWER_OF_FLAG: dict[str, str] = {
     "--kv": "quality", "--adapt-async": "nonrepeatable",
 }
 
+#: Which environment variables change answers by themselves, for preset notices.
+ANSWER_OF_ENV: dict[str, str] = {
+    "STRATA_BATCH_PCIE_FRAC": "placement",
+    "STRATA_MTP_KV_INT8": "placement",
+    "STRATA_ADAPT_OVERLAP": "nonrepeatable",
+    "STRATA_INK_VERIFY_FAST_X": "placement",
+    "STRATA_INK_SPEC_KV": "quality",
+    "STRATA_INK_SPEC_KV_TOP": "placement",
+    "STRATA_INK_SPEC_KV_TAU": "placement",
+    "STRATA_INK_EXACT": "placement",
+    "STRATA_INK_DEC_PCIE_SHARE": "placement",
+    "STRATA_INK_TIER_ROWS": "placement",
+    "STRATA_INK_TIER_SWAPS": "placement",
+    "STRATA_INK_GGUF_TC": "placement",
+}
+
 
 # --------------------------------------------------------------------------- the context rules run in
 
@@ -195,7 +325,7 @@ class Context:
     """The machine and the choices a candidate plan is made for."""
 
     backend: str = "cuda"                 # cuda | hip | sycl | metal | cpu
-    family: str = "flash-next"            # flash-next | qwen36
+    family: str = "flash-next"            # flash-next | qwen36 | inkling-2-mini
     gpu_count: int = 1
     vram_mib: int = 0                     # the card the model runs on (smallest if several)
     ram_gib: int = 0
@@ -211,16 +341,28 @@ class Context:
     facts: dict[str, Any] = field(default_factory=dict)    # parsed from the base run's engine log
     engine_flags: Sequence[str] | None = None
     base_args: list[str] = field(default_factory=list)
+    concurrency: int = 1
+    base_env: dict[str, str] = field(default_factory=dict)
+
+
+def _int_opt(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def condition_holds(name: str, ctx: Context) -> bool:
     f = ctx.facts
+    batch_n = max(ctx.concurrency, _int_opt(_current(ctx.base_args, "--batch")),
+                  _int_opt(_current(ctx.base_args, "--parallel")), _int_opt(f.get("batch_slots")))
+    kv_cur = (_current(ctx.base_args, "--kv") or "fp16").lower()
     return {
         "resident_ram": bool(f.get("resident_ram")) or "--resident-experts" in ctx.base_args,
         "one_gpu": ctx.gpu_count <= 1,
         "two_gpus": ctx.gpu_count == 2,
         "hybrid_cpu": ctx.hybrid_cpu,
-        "hybrid_experts": bool(f.get("hybrid_experts")),
+        "hybrid_experts": bool(f.get("hybrid_experts")) or _int_opt(f.get("inkling_host_experts")) > 0,
         "vram_ge_24g": ctx.vram_mib >= 24000,
         "discrete_gpu": not (ctx.arch and ctx.arch.split(":")[0] in ("gfx1151", "gfx1150", "gfx1103")),   # an APU's pool is shared with the expert cache
         "vram_le_8g": 0 < ctx.vram_mib <= 8400,
@@ -230,12 +372,26 @@ def condition_holds(name: str, ctx: Context) -> bool:
         "ram_bound": bool(ctx.ram_gib and ctx.model_gib and ctx.ram_gib - ctx.model_gib < 30),
         "ctx_ge_128k": ctx.context_tokens >= 98304,
         "long_prompts": ctx.context_tokens >= 65536 or ctx.use == "coding",
+        "batch_mode": batch_n >= 2,
+        "batch_ge_4": batch_n >= 4,
+        "batch_ge_8": batch_n >= 8,
+        "kv_streaming": _current(ctx.base_args, "--kv-resident") is not None,
+        "has_mtp": _current(ctx.base_args, "--mtp") is not None,
+        "batch_mtp": "--batch-mtp" in ctx.base_args or ctx.base_env.get("STRATA_BATCH_MTP") not in (None, "", "0"),
+        "ink_paged_kv": bool(f.get("inkling_paged_kv")) or ctx.context_tokens > 32768 or batch_n >= 2,
+        "ink_dflash2": bool(f.get("inkling_dflash2")) or bool(ctx.base_env.get("STRATA_INK_DFLASH_PACK")),
+        "ink_host_kv": bool(f.get("inkling_host_slabs")) or (ctx.context_tokens >= 98304 and (bool(f.get("inkling_paged_kv")) or ctx.context_tokens > 32768)),
+        "ink_spec_kv": ctx.base_env.get("STRATA_INK_SPEC_KV") == "1",
+        "ink_gguf": any(a.lower().endswith(".gguf") for a in ctx.base_args),
+        "ink_bf16c_or_fp16": kv_cur in ("fp16", "bf16c", "auto"),
     }.get(name, False)
 
 
 def machine_classes(ctx: Context) -> list[str]:
     """The classes of 6.2 this machine belongs to, in the order their candidate lists are walked."""
     classes: list[str] = []
+    if ctx.family == "inkling-2-mini":
+        return ["I"]
     if ctx.family == "qwen36":
         classes.append("D" if ctx.facts.get("hybrid_experts") else "E")
         return classes
@@ -364,9 +520,17 @@ def answer_class(args: dict[str, Any], env: dict[str, str | None] | None = None,
     for flag, value in args.items():
         if base_args.get(flag) == value:
             continue
-        cls = ANSWER_OF_FLAG.get(flag)
+        cls = "placement" if flag == "--kv" and str(value).lower() == "bf16c" else ANSWER_OF_FLAG.get(flag)
         if cls:
             fields.append(flag)
+            if ANSWER_ORDER.index(cls) > ANSWER_ORDER.index(worst):
+                worst = cls
+    for key, value in (env or {}).items():
+        if value is None:
+            continue
+        cls = ANSWER_OF_ENV.get(key)
+        if cls:
+            fields.append(key)
             if ANSWER_ORDER.index(cls) > ANSWER_ORDER.index(worst):
                 worst = cls
     return worst, fields
@@ -389,6 +553,11 @@ def dynamic_value(spec: str, ctx: Context) -> Any:
         value = int(workers) - int(spec[len("workers-"):])
         floor = max(2, int(workers) - 1)            # one step down at most (6.2 F); never two below (6.2 C)
         return value if value >= floor else None
+    if spec == "ink_host_threads":
+        threads = ctx.logical_threads
+        if threads and threads > 16:
+            return str(min(32, int(threads)))
+        return None
     return None
 
 
@@ -452,6 +621,7 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
                 skip("this PC does not match: " + ", ".join(miss).replace("_", " "))
                 continue
             args = dict(arm.set_args)
+            env = dict(arm.env)
             bad = False
             for flag, spec in arm.dynamic.items():
                 v = dynamic_value(spec, ctx)
@@ -459,7 +629,10 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
                     skip("the engine's current value could not be read")
                     bad = True
                     break
-                args[flag] = v
+                if flag.startswith("STRATA_"):
+                    env[flag] = str(v)
+                else:
+                    args[flag] = v
             if bad:
                 continue
             if ctx.engine_flags is not None:
@@ -467,18 +640,20 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
                 if unknown:
                     skip("this engine does not accept " + ", ".join(unknown))
                     continue
-            problems = check_setting(args, dict(arm.env), ctx)
+            problems = check_setting(args, env, ctx)
             if problems:
                 skip("; ".join(problems))
                 continue
-            if all(_current(ctx.base_args, f) == _norm(v) for f, v in args.items()) and not arm.env:
+            same_args = all(_current(ctx.base_args, f) == _norm(v) for f, v in args.items())
+            same_env = all(ctx.base_env.get(k) == (None if v is None else str(v)) for k, v in env.items())
+            if same_args and same_env and (args or env):
                 skip("already the current setting")
                 continue
-            sig = signature(args, arm.env)
+            sig = signature(args, env)
             if history_bad and (sig in history_bad or arm.id in history_bad):
                 skip("did not start on this PC before")
                 continue
-            chosen.append(PlannedArm(arm, args, dict(arm.env)))
+            chosen.append(PlannedArm(arm, args, env))
     return chosen, skipped
 
 
