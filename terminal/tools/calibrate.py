@@ -227,7 +227,10 @@ def doc_prompt(tok, *, inkling: bool = False):
     """`make(i, n)`: a fresh prompt of about n tokens - the same stretch of the docs' text for every i, after a header
     that differs for every i, so no read reuses an earlier one's cache and the reads differ only in their chunks (where
     experts are streamed, the read speed depends on the text: a different stretch per read measured the text)."""
-    text = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted((ROOT / "docs" if (ROOT / "docs").is_dir() else ROOT.parent / "docs").glob("*.md")))
+    docs_dir = ROOT / "docs" if (ROOT / "docs").is_dir() else ROOT.parent / "docs"
+    text = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(docs_dir.glob("*.md"))) if docs_dir.is_dir() else ""
+    if not text.strip():
+        text = "\n\n".join(PROMPTS) * 16
     body = tok.encode(text, parse_special=False) or [0]
     if inkling:
         tail = tok.encode("<|end_message|><|message_model|><|content_text|>", parse_special=True)
@@ -412,12 +415,19 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
 
             def start_engine(args, env=None):
                 e = child_env(cfg)
-                e.update(env or {})
+                for k, v in (env or {}).items():
+                    if v is None:
+                        e.pop(k, None)
+                    else:
+                        e[k] = str(v)
                 return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=e)
         tok = load_tokenizer(Path(cfg["tokenizer"]))
         if is_inkling_cfg(cfg):
             ids_list = [inkling_chat_ids(tok, p) for p in PROMPTS]
-            base_env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items() if v is not None}
+            base_env = {k: v for k, v in os.environ.items() if k.startswith(("STRATA_INK_", "STRATA_INKLING_"))}
+            for k, v in (cfg.get("env") or {}).items():
+                if v is not None:
+                    base_env[str(k)] = str(v)
             return measure_inkling(
                 engine_args(cfg), ids_list, start_engine, say,
                 base_env=base_env, long_prompt=doc_prompt(tok, inkling=True),
@@ -840,6 +850,32 @@ def _measure_inkling_cand(start_engine, args: list[str], env_ov: dict[str, str],
         close(e)
 
 
+def _inkling_log_facts(eng) -> dict:
+    """Read Inkling engine startup facts (host experts, VRAM KV pool tokens, DFlash2 mode) from the engine's log."""
+    import re
+    log_path = getattr(eng, "log_path", None)
+    if not log_path:
+        return {}
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 65536))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return {}
+    out: dict = {}
+    m = re.findall(r"experts=\d+[^\n/]*/\s*(\d+)\s+host", text)
+    if m:
+        out["inkling_host_experts"] = int(m[-1])
+    m = re.findall(r"shared VRAM pool = \d+ blocks \((\d+) tokens", text)
+    if m:
+        out["inkling_kv_vram_tokens"] = int(m[-1])
+    m = re.findall(r"\[InkDFlash2\]\s+Ready\s+\(mode=(\w+)", text)
+    if m:
+        out["inkling_dflash2"] = m[-1]
+    return out
+
+
 def measure_inkling(base_args: list[str], ids_list, start_engine, say=print, *,
                     base_env: dict[str, str] | None = None, long_prompt=None,
                     host_cpus: int | None = None, progress=None, cancel_event=None) -> dict:
@@ -864,7 +900,8 @@ def measure_inkling(base_args: list[str], ids_list, start_engine, say=print, *,
     say("  Loading Inkling-2-Mini for baseline measurement ...")
     eng = _call_start(start_engine, cur_args, cur_env)
     try:
-        info = dict(getattr(eng, "info", {}) or {})
+        info = _inkling_log_facts(eng)
+        info.update(dict(getattr(eng, "info", {}) or {}))
         s = Session(eng, ids_list, cancel_event)
         s.warm_up(1)
         base_short = [s.rate(), s.rate()]
@@ -1055,8 +1092,8 @@ def measure_inkling(base_args: list[str], ids_list, start_engine, say=print, *,
             key = "default" if tc is None else "/".join(tc)
             ov = dict(cur_env)
             if tc is None:
-                ov.pop("STRATA_INK_TIER_ROWS", None)
-                ov.pop("STRATA_INK_TIER_SWAPS", None)
+                ov["STRATA_INK_TIER_ROWS"] = None
+                ov["STRATA_INK_TIER_SWAPS"] = None
             else:
                 ov["STRATA_INK_TIER_ROWS"] = tc[0]
                 ov["STRATA_INK_TIER_SWAPS"] = tc[1]
