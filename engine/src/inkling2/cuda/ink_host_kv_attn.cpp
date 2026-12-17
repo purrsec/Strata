@@ -542,9 +542,12 @@ int ink_host_kv_select_topk_fp16(
     int n_ublocks,
     int M,
     int top_k,
+    int cap,
+    int recent_n,
     int* out_indices) {
     if (n_ublocks <= 0 || top_k <= 0) return 0;
-    if (n_ublocks <= top_k) {
+    if (cap <= 0) cap = top_k;
+    if (n_ublocks <= cap) {
         for (int i = 0; i < n_ublocks; ++i) out_indices[i] = i;
         return n_ublocks;
     }
@@ -558,19 +561,51 @@ int ink_host_kv_select_topk_fp16(
 
     // Score every block using Quest/FreeKV exact upper bound: sum_d max(q*k_min, q*k_max) across active slots & heads
     std::vector<float> scores((size_t)n_ublocks, -1e30f);
-    // Find max pos_start to pin the 4 most recent host blocks + 2 earliest host blocks
-    int min_pos = 1 << 30, max_pos = -1;
+    // Pinned blocks attend exactly and never consume the scored `top_k` budget:
+    //   - the 2 earliest host blocks (attention sinks / system header),
+    //   - the `recent_n` most recent host blocks PER ACTIVE SLOT (slot_mask), so a conversation whose
+    //     KV was demoted to host RAM keeps its own recent turns visible (loops otherwise: the model
+    //     re-does finished work it cannot see).  The pin budget keeps >= 8 blocks for the scored far past.
+    int min_pos = 1 << 30;
+    int newest[16] = {};
     for (int i = 0; i < n_ublocks; ++i) {
         if (ublocks[i].pos_start < min_pos) min_pos = ublocks[i].pos_start;
-        if (ublocks[i].pos_start > max_pos) max_pos = ublocks[i].pos_start;
+        uint32_t mask = ublocks[i].slot_mask;
+        while (mask) {
+            const int m = __builtin_ctz(mask);
+            mask &= (mask - 1u);
+            if (m >= M || m >= 16) break;
+            if (ublocks[i].pos_start > newest[m]) newest[m] = ublocks[i].pos_start;
+        }
+    }
+    int r_eff = recent_n;
+    if (r_eff > 0) {
+        const int room = std::max(1, (cap > 10 ? cap - 10 : 0) / std::max(1, M));
+        r_eff = std::min(recent_n, room);
+    }
+    std::vector<uint8_t> pinned((size_t)n_ublocks, 0);
+    int n_pin = 0;
+    for (int i = 0; i < n_ublocks; ++i) {
+        const auto& ub = ublocks[i];
+        bool pin = (ub.pos_start <= min_pos + kBlockTok);
+        if (!pin && r_eff > 0) {
+            uint32_t mask = ub.slot_mask;
+            while (mask && !pin) {
+                const int m = __builtin_ctz(mask);
+                mask &= (mask - 1u);
+                if (m >= M || m >= 16) break;
+                pin = (ub.pos_start >= newest[m] - (r_eff - 1) * kBlockTok);
+            }
+        }
+        if (pin) { pinned[i] = 1; ++n_pin; }
     }
 
     // Score in parallel if many blocks (> 128), else single-threaded (< 30 us!)
     auto score_range = [&](int a, int b) {
         for (int bi = a; bi < b; ++bi) {
             const auto& ub = ublocks[bi];
-            // Always pin first 2 host blocks (attention sinks / system header) and last 4 host blocks (recent context)
-            if (ub.pos_start <= min_pos + kBlockTok || ub.pos_start >= max_pos - 3 * kBlockTok) {
+            // Sinks + per-slot recent blocks are pinned for free (they must not eat the scored top_k!)
+            if (pinned[bi]) {
                 scores[bi] = 1e20f;
                 continue;
             }
@@ -626,7 +661,7 @@ int ink_host_kv_select_topk_fp16(
 
     std::vector<int> idx((size_t)n_ublocks);
     for (int i = 0; i < n_ublocks; ++i) idx[i] = i;
-    const int k = std::min(top_k, n_ublocks);
+    const int k = std::min(n_ublocks, std::max(n_pin, std::min(cap, n_pin + top_k)));
     std::nth_element(idx.begin(), idx.begin() + k, idx.end(),
                      [&](int a, int b) { return scores[a] > scores[b]; });
     // Sort selected indices to preserve physical slab contiguity for coalesced 26.2 GB/s PCIe Gen4 DMA!
@@ -1018,7 +1053,7 @@ void ink_host_kv_build_summary_bf16c(const void* slab_raw_k, const float* slab_r
 int ink_host_kv_select_topk_bf16c(
     const float* q, const void* const* slab_raw_k, const float* const* slab_raw_ksc,
     InkBlockSummary* const* slab_sums, const InkHostKvUniqueBlock* ublocks, int n_ublocks,
-    int M, int top_k, int* out_indices) {
+    int M, int top_k, int cap, int recent_n, int* out_indices) {
     if (n_ublocks <= 0 || top_k <= 0) return 0;
     for (int i = 0; i < n_ublocks; ++i) {
         const auto& ub = ublocks[i];
@@ -1026,7 +1061,7 @@ int ink_host_kv_select_topk_bf16c(
         if (!sm->valid) ink_host_kv_build_summary_bf16c(slab_raw_k[ub.slab], slab_raw_ksc[ub.slab], ub.boff, ub.max_pos_len, sm);
     }
     // Once summaries are populated in FP16, reuse the exact same AVX2 Quest/FreeKV Top-K scorer!
-    return ink_host_kv_select_topk_fp16(q, slab_raw_k, slab_sums, ublocks, n_ublocks, M, top_k, out_indices);
+    return ink_host_kv_select_topk_fp16(q, slab_raw_k, slab_sums, ublocks, n_ublocks, M, top_k, cap, recent_n, out_indices);
 }
 
 }  // namespace strata::ink

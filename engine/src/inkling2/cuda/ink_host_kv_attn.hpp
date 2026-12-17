@@ -45,7 +45,10 @@ struct InkBlockSummary {
 void ink_host_kv_build_summary_fp16(const void* slab_raw_k, int boff, int pos_len, InkBlockSummary* out_sum);
 
 // Speculatively score all host blocks using query q[M, 24, 128] (either Q(t-1) during SWA visits or real Q(t) on correction)
-// and return indices into `ublocks` of the Top-K critical blocks (+ sink + recent blocks), sorted by block order!
+// and return indices into `ublocks` of the pinned + Top-K critical blocks, sorted by block order!
+// Pinned (never scored away, do not consume `top_k`): the 2 earliest blocks (attention sinks / system header)
+// and the `recent_n` most recent blocks PER ACTIVE SLOT (`slot_mask`), so a session's own recent turns stay
+// exact even when the whole conversation was demoted to host RAM.  Total returned is <= `cap` (TideCache tile).
 int ink_host_kv_select_topk_fp16(
     const float* q,                       // [M, 24, 128]
     const void* const* slab_raw_k,        // [n_slabs] raw host __half*
@@ -53,8 +56,10 @@ int ink_host_kv_select_topk_fp16(
     const InkHostKvUniqueBlock* ublocks,  // [n_ublocks] candidate past host blocks
     int n_ublocks,
     int M,
-    int top_k,                            // max blocks to select (<= 44)
-    int* out_indices);                    // [top_k] selected indices into ublocks
+    int top_k,                            // max SCORED blocks to select on top of the pinned ones
+    int cap,                              // hard cap on the returned count (TideCache tile blocks, <= 48)
+    int recent_n,                         // per-slot recent blocks pinned exactly (0 disables the pin)
+    int* out_indices);                    // [cap] selected indices into ublocks
 
 // FreeKV Section 3.3: min group-pooled cosine similarity between Q(t) and Q(t-1) across all active slots & 8 KV groups!
 float ink_host_kv_min_q_cosine(const float* q_cur, const float* q_prev, int M);
@@ -91,6 +96,8 @@ int ink_host_kv_select_topk_bf16c(
     int n_ublocks,
     int M,
     int top_k,
+    int cap,
+    int recent_n,
     int* out_indices);
 
 }  // namespace strata::ink

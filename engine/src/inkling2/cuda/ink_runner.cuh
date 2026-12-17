@@ -1959,6 +1959,7 @@ struct InkCudaRunner {
     // Stage F (opt-in STRATA_INK_SPEC_KV=1): FreeKV (ICLR 2026) + HERALD (Nov 2026) Speculative Sparse 1M!
     bool step_spec_kv = false;
     int  spec_kv_top  = 36;
+    int  spec_kv_recent = 16;   // pinned exact recent blocks per active slot (STRATA_INK_SPEC_KV_RECENT)
     float spec_kv_tau = 0.78f;
     std::vector<InkHostKvUniqueBlock> spec_cand_blocks;   // all non-tail past host blocks
     std::vector<InkHostKvUniqueBlock> spec_sel_blocks;    // selected Top-K blocks for current visit
@@ -1995,10 +1996,10 @@ struct InkCudaRunner {
             ss[si]  = host_slabs[v][si].sums.data();
         }
         int sel_idx[kTideTileBlks];
-        const int k_cap = std::min(spec_kv_top, kTideTileBlks);
+        // Pins (sinks + per-slot recent window) + scored Top-K of the far past, hard-capped at the TideCache tile!
         const int n_sel = (kv_dtype == InkKvDtype::BF16C)
-            ? ink_host_kv_select_topk_bf16c(q_src, rk, rks, ss, spec_cand_blocks.data(), nc, M, k_cap, sel_idx)
-            : ink_host_kv_select_topk_fp16(q_src, rk, ss, spec_cand_blocks.data(), nc, M, k_cap, sel_idx);
+            ? ink_host_kv_select_topk_bf16c(q_src, rk, rks, ss, spec_cand_blocks.data(), nc, M, spec_kv_top, kTideTileBlks, spec_kv_recent, sel_idx)
+            : ink_host_kv_select_topk_fp16(q_src, rk, ss, spec_cand_blocks.data(), nc, M, spec_kv_top, kTideTileBlks, spec_kv_recent, sel_idx);
         spec_sel_blocks.resize((size_t)n_sel);
         for (int i = 0; i < n_sel; ++i) spec_sel_blocks[i] = spec_cand_blocks[sel_idx[i]];
         // Reuse tide_enqueue_tile by temporarily swapping gpu_ublocks!
@@ -2152,8 +2153,10 @@ struct InkCudaRunner {
         static const bool spec_kv_env = [] { const char* e = std::getenv("STRATA_INK_SPEC_KV"); return e && e[0] == '1'; }();
         static const int  spec_top_env = [] { const char* e = std::getenv("STRATA_INK_SPEC_KV_TOP"); return (e && std::atoi(e) > 0) ? std::min(48, std::atoi(e)) : 36; }();
         static const float spec_tau_env = [] { const char* e = std::getenv("STRATA_INK_SPEC_KV_TAU"); return (e && std::atof(e) > 0.0) ? (float)std::atof(e) : 0.78f; }();
+        static const int  spec_recent_env = [] { const char* e = std::getenv("STRATA_INK_SPEC_KV_RECENT"); return (e && std::atoi(e) >= 0) ? std::atoi(e) : 16; }();
         spec_kv_top = spec_top_env;
         spec_kv_tau = spec_tau_env;
+        spec_kv_recent = spec_recent_env;
         step_spec_kv = false;
         spec_cand_blocks.clear();
 
