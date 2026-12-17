@@ -456,7 +456,32 @@ public:
         return restore_checkpoint(slot, seq_len, true);
     }
     void set_active_slots_mask(uint64_t mask) override {
-        if (runner_) runner_->active_slots_mask = mask;
+        if (runner_) runner_->set_active_slots(mask);
+        // Opt-in STRATA_INK_SLOT_IDLE_RELEASE_S (0 = off, the default): a conversation idle for longer than
+        // this many seconds gives its whole K/V back - a returning turn re-prefills.  Without it, parked
+        // conversations held the pool forever (1.17M tokens over 9 days on the machine this was measured on).
+        static const double idle_rel_s = [] { const char* e = std::getenv("STRATA_INK_SLOT_IDLE_RELEASE_S");
+                                             return (e && std::atof(e) > 0.0) ? std::atof(e) : 0.0; }();
+        if (!runner_ || !runner_->paged_kv_active || idle_rel_s <= 0.0) return;
+        const auto now = std::chrono::steady_clock::now();
+        for (int s = 0; s < max_slots_ && s < 64; ++s) {
+            if (mask & (1ull << s)) continue;
+            const double idle = std::chrono::duration<double>(now - runner_->kv_slot_wall[s]).count();
+            if (idle <= idle_rel_s) continue;
+            runner_->kv_slot_wall[s] = now;    // re-check this slot only after another timeout
+            bool holds = false;
+            const int32_t* pt = runner_->h_page_table.data() + (size_t)s * runner_->kv_page_stride;
+            for (int b = 0; b < runner_->kv_page_stride; ++b) if (pt[b] >= 0) { holds = true; break; }
+            if (!holds) continue;
+            runner_->paged_release_slot(s, 0);
+            if (s < (int)prompt_ckpts_.size()) prompt_ckpts_[s] = PromptCkpt{};
+            if (s < (int)shared_ckpts_.size()) shared_ckpts_[s] = PromptCkpt{};
+            snap_active_[s] = false;
+            if (tree_snap_slot_ == s) tree_snap_ready_ = false;
+            if (dflash2_slot_ == s) { dflash2_slot_ = -1; dflash2_valid_pos_ = -1; }
+            if (s == 0) dspark_slot_ = -1;
+            std::fprintf(stderr, "[InkPagedKV] slot %d idle for %.0f s: K/V released (checkpoint dropped)\n", s, idle);
+        }
     }
     bool clone_global_shared_prefix(int dst_slot, int seq_len) override {
         if (!initialized_ || !runner_ || !runner_->paged_kv_active) return false;

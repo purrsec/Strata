@@ -894,6 +894,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             continue;
         }
 
+        // Inform the backend which slots are active BEFORE any step work - the solo fast paths below
+        // `continue` past the batched section, and a stale mask let the KV pool demote the very slot
+        // that was generating (the tiering also times the slots for LRU order and re-heats the slots
+        // that just came back from idle).
+        {
+            uint64_t amask = 0;
+            for (int s = 0; s < P && s < 64; ++s) if (reqs[s].active) amask |= (1ull << s);
+            backend.set_active_slots_mask(amask);
+        }
+
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
         if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
             reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
@@ -1031,13 +1041,6 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         int token_budget = std::max(chunk_sz, n_active);
         std::vector<int> prefill_fed(P, 0);
         double t_step0 = now_s();
-
-        // Inform backend which slots are currently active so VRAM pool demotes only idle slots!
-        {
-            uint64_t amask = 0;
-            for (int s = 0; s < P && s < 64; ++s) if (reqs[s].active) amask |= (1ull << s);
-            backend.set_active_slots_mask(amask);
-        }
 
         // Dynamic Leader-Follower Zero-Copy Clone: if a waiting follower slot at prefill_pos == 0 matches
         // the newly-saved global_shared_prefix, clone it immediately instead of redundantly prefilling!

@@ -15,6 +15,7 @@
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_kv_grow.hpp"
 #include "strata/core/ink_kv_reserve.hpp"
+#include "strata/core/ink_kv_tier_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1904,6 +1905,12 @@ struct InkCudaRunner {
     int  kv_dev_blocks   = 0;
     int  kv_host_slabs   = 0;
     uint64_t active_slots_mask = 0;
+    // KV pool tiering (VRAM = hot/fresh, host slabs = cold): last-active step counter per slot (0 = never
+    // active, the coldest) for the LRU demotion order, and the wall time of the last active step for the
+    // opt-in idle release (STRATA_INK_SLOT_IDLE_RELEASE_S, backend side).
+    uint64_t kv_slot_seq[64] = {};
+    uint64_t kv_seq = 0;
+    std::chrono::steady_clock::time_point kv_slot_wall[64] = {};
     int32_t* d_page_table = nullptr;
     std::vector<int32_t> h_page_table;
     std::vector<int32_t> blk_ref;
@@ -2273,25 +2280,48 @@ struct InkCudaRunner {
         return true;
     }
 
-    bool paged_demote_one_idle_slot() {
-        if (!paged_kv_active || active_slots_mask == 0ull || kv_dev_blocks <= 0) return false;
-        // Find an idle slot holding private (blk_ref == 1) VRAM blocks and demote them losslessly to Host RAM!
-        int best_slot = -1, best_cnt = 0;
-        for (int s = 0; s < max_slots && s < 64; ++s) {
-            if (active_slots_mask & (1ull << s)) continue;
-            int cnt = 0;
-            const int32_t* pt = h_page_table.data() + (size_t)s * kv_page_stride;
-            for (int b = 0; b < kv_page_stride; ++b) {
-                const int32_t p = pt[b];
-                if (p >= 0 && p < kv_dev_blocks && blk_ref[p] == 1) ++cnt;
+    // LRU-first tiering: demote `need` private VRAM blocks of the least-recently-active IDLE slots (never an
+    // active slot, never `keep_slot` - the freshest conversation gives nothing), oldest logical blocks first,
+    // and only as many blocks as this allocation needs.  The old whole-slot "richest idle" waves pushed the
+    // just-parked conversation (rich AND fresh) to host RAM at the first breath between two turns.
+    int paged_demote_idle_blocks(int need, int keep_slot = -1) {
+        if (!paged_kv_active || need <= 0 || kv_dev_blocks <= 0) return 0;
+        int victims[64];
+        const int nv = strata::core::ink_kv_tier_victims(kv_slot_seq, active_slots_mask,
+                                                        std::min(max_slots, 64), keep_slot, victims, 64);
+        int moved = 0;
+        bool host_full = false;
+        for (int vi = 0; vi < nv && moved < need && !host_full; ++vi) {
+            const int s = victims[vi];
+            int32_t* pt = h_page_table.data() + (size_t)s * kv_page_stride;
+            int dirty_lo = kv_page_stride, dirty_hi = -1;
+            for (int b = 0; b < kv_page_stride && moved < need; ++b) {
+                const int32_t vp = pt[b];
+                if (vp < 0 || vp >= kv_dev_blocks || blk_ref[vp] != 1) continue;
+                if (free_host_blks.empty() && !paged_alloc_host_slab()) { host_full = true; break; }
+                const int32_t hp = free_host_blks.back();
+                free_host_blks.pop_back();
+                blk_ref[hp] = 1;
+                paged_copy_block_all8(vp, hp);
+                pt[b] = hp;
+                blk_ref[vp] = 0;
+                free_dev_blks.push_back(vp);
+                if (b < dirty_lo) dirty_lo = b;
+                if (b > dirty_hi) dirty_hi = b;
+                ++moved;
             }
-            if (cnt > best_cnt) { best_cnt = cnt; best_slot = s; }
+            if (dirty_lo <= dirty_hi) paged_upload_slot_range(s, dirty_lo, dirty_hi);
         }
-        if (best_slot < 0 || best_cnt <= 0) return false;
+        return moved;
+    }
 
-        int32_t* pt = h_page_table.data() + (size_t)best_slot * kv_page_stride;
+    // Sliding window: an ACTIVE session that outgrows the shared pool demotes its OWN oldest blocks (the far
+    // past goes cold, the newest stay hot) - reached only when no idle slot has private blocks to give.
+    int paged_demote_slot_oldest(int slot, int need) {
+        if (!paged_kv_active || slot < 0 || slot >= max_slots || need <= 0 || kv_dev_blocks <= 0) return 0;
+        int32_t* pt = h_page_table.data() + (size_t)slot * kv_page_stride;
         int dirty_lo = kv_page_stride, dirty_hi = -1, moved = 0;
-        for (int b = 0; b < kv_page_stride; ++b) {
+        for (int b = 0; b < kv_page_stride && moved < need; ++b) {
             const int32_t vp = pt[b];
             if (vp < 0 || vp >= kv_dev_blocks || blk_ref[vp] != 1) continue;
             if (free_host_blks.empty() && !paged_alloc_host_slab()) break;
@@ -2306,18 +2336,24 @@ struct InkCudaRunner {
             if (b > dirty_hi) dirty_hi = b;
             ++moved;
         }
-        if (dirty_lo <= dirty_hi) paged_upload_slot_range(best_slot, dirty_lo, dirty_hi);
-        return moved > 0;
+        if (dirty_lo <= dirty_hi) paged_upload_slot_range(slot, dirty_lo, dirty_hi);
+        return moved;
     }
 
-    int paged_alloc_block() {
+    int paged_alloc_block(int for_slot = -1) {
         if (!free_dev_blks.empty()) {
             int id = free_dev_blks.back();
             free_dev_blks.pop_back();
             blk_ref[id] = 1;
             return id;
         }
-        if (paged_demote_one_idle_slot() && !free_dev_blks.empty()) {
+        if (paged_demote_idle_blocks(1, for_slot) > 0 && !free_dev_blks.empty()) {
+            int id = free_dev_blks.back();
+            free_dev_blks.pop_back();
+            blk_ref[id] = 1;
+            return id;
+        }
+        if (for_slot >= 0 && paged_demote_slot_oldest(for_slot, 1) > 0 && !free_dev_blks.empty()) {
             int id = free_dev_blks.back();
             free_dev_blks.pop_back();
             blk_ref[id] = 1;
@@ -2328,6 +2364,52 @@ struct InkCudaRunner {
         free_host_blks.pop_back();
         blk_ref[id] = 1;
         return id;
+    }
+
+    // Hot promotion: a slot coming back from idle gets its NEWEST host blocks back into VRAM (newest first,
+    // everything that fits once the LRU-idle slots gave what they could).  On the machine this was measured
+    // on, a 30K conversation re-heating is ~92 MB of device-to-device copies (< 1 ms, once per resume).
+    int paged_promote_slot_hot(int slot) {
+        if (!paged_kv_active || slot < 0 || slot >= max_slots) return 0;
+        int32_t* pt = h_page_table.data() + (size_t)slot * kv_page_stride;
+        int dirty_lo = kv_page_stride, dirty_hi = -1, moved = 0;
+        for (int b = kv_page_stride - 1; b >= 0; --b) {
+            const int32_t hp = pt[b];
+            if (hp < 0 || hp < kv_dev_blocks) continue;   // not allocated, or already hot
+            if (free_dev_blks.empty() && paged_demote_idle_blocks(1, slot) <= 0) break;
+            if (free_dev_blks.empty()) break;
+            const int32_t dp = free_dev_blks.back();
+            free_dev_blks.pop_back();
+            blk_ref[dp] = 1;
+            paged_copy_block_all8(hp, dp);
+            pt[b] = dp;
+            paged_decref_block(hp);                        // frees the cold block (summary invalidated inside)
+            if (b < dirty_lo) dirty_lo = b;
+            if (b > dirty_hi) dirty_hi = b;
+            ++moved;
+        }
+        if (dirty_lo <= dirty_hi) paged_upload_slot_range(slot, dirty_lo, dirty_hi);
+        return moved;
+    }
+
+    // The serve loop calls this EVERY step (the solo fast paths included, which skip the batched section)
+    // before any step work: it times the slots for the LRU order, then re-heats the conversations that
+    // just came back from idle.  The stale-mask bug it fixes: a solo turn ran with the mask of the last
+    // batched step, so the pool could demote the slot that was generating.
+    void set_active_slots(uint64_t mask) {
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t newly = mask & ~active_slots_mask;
+        for (int s = 0; s < max_slots && s < 64; ++s) {
+            if (mask & (1ull << s)) {
+                kv_slot_seq[s] = ++kv_seq;
+                kv_slot_wall[s] = now;
+            }
+        }
+        active_slots_mask = mask;
+        if (!paged_kv_active) return;
+        for (int s = 0; s < max_slots && s < 64; ++s) {
+            if (newly & (1ull << s)) paged_promote_slot_hot(s);
+        }
     }
 
     void paged_decref_block(int phys) {
@@ -2451,14 +2533,14 @@ struct InkCudaRunner {
         for (int b = b_lo; b <= b_hi; ++b) {
             int32_t& entry = h_page_table[(size_t)slot * kv_page_stride + b];
             if (entry < 0) {
-                int np = paged_alloc_block();
+                int np = paged_alloc_block(slot);
                 if (np < 0) return false;
                 entry = np;
                 if (b < dirty_lo) dirty_lo = b;
                 if (b > dirty_hi) dirty_hi = b;
             } else if (blk_ref[entry] > 1) {
                 // Copy-on-Write: slot is writing into a shared prefix block!
-                int np = paged_alloc_block();
+                int np = paged_alloc_block(slot);
                 if (np < 0) return false;
                 paged_copy_block_all8(entry, np);
                 paged_decref_block(entry);
