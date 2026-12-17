@@ -2179,6 +2179,7 @@ struct InkHybridEngine {
     int flip_idx = 0;
     static constexpr int kFlipCap = 4096;
     uint64_t tier_swaps_total = 0, tier_rounds = 0;
+    uint64_t tier_h2d_bytes = 0;   // cumulative expert swap-in bytes (host->VRAM)
     bool tier_log = false;
 
 
@@ -2341,6 +2342,7 @@ struct InkHybridEngine {
                     key_to_slot[(size_t)out_g] = -1;
                 }
                 INK_CK(cudaMemcpyAsync(dst, im.body, im.body_bytes, cudaMemcpyHostToDevice, st));
+                tier_h2d_bytes += (uint64_t)im.body_bytes;
                 InkExpertDev pro{};
                 pro.body_off = (uint64_t)((intptr_t)dst - (intptr_t)d_sec4);
                 pro.dn_off = im.dn_off;

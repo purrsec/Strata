@@ -581,6 +581,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
     auto finish_req = [&](ActiveReq& rq, const char* reason) {
         const double dec_ms = (rq.decode_t0 > 0.0) ? (now_s() - rq.decode_t0) * 1000.0 : 0.0;
+        {   // Roofline instrumentation: cumulative PCIe counters on the engine log at every request end
+            // (deltas between consecutive lines attribute the traffic per request on a single stream)
+            const auto bst = backend.stats();
+            if (bst.pcie_tide_h2d_bytes || bst.pcie_kv_d2h_bytes || bst.pcie_kv_h2d_bytes || bst.pcie_expert_h2d_bytes || bst.expert_tier_swaps) {
+                std::fprintf(stderr, "[InkPCIe] cum: tide_h2d=%.2f GiB kv_d2h=%.2f GiB kv_h2d=%.2f GiB experts_h2d=%.2f GiB swaps=%llu\n",
+                             (double)bst.pcie_tide_h2d_bytes / 1073741824.0, (double)bst.pcie_kv_d2h_bytes / 1073741824.0,
+                             (double)bst.pcie_kv_h2d_bytes / 1073741824.0, (double)bst.pcie_expert_h2d_bytes / 1073741824.0,
+                             (unsigned long long)bst.expert_tier_swaps);
+            }
+        }
         if (rq.is_solo) {
             // Emit full 9-field DONE line so server.py _parse_done() records drafts_accepted, drafts_offered, reused (#6633, #6627)!
             proto("DONE %d %d %.1f %.1f %s %d %d %d",

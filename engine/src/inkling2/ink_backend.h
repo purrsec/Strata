@@ -53,6 +53,11 @@ struct BackendStats {
     KvDtype kv_dtype = KvDtype::FP16;
     uint64_t expert_selections = 0;   // routed experts counted on the batched path (decode), 0 when the backend does not count
     uint64_t expert_misses = 0;       // of those, the ones not in the card
+    uint64_t pcie_tide_h2d_bytes = 0;   // KV host->VRAM tide streams (decode/draft reads), cumulative
+    uint64_t pcie_kv_d2h_bytes = 0;     // KV VRAM->host demotes (tiering writes), cumulative
+    uint64_t pcie_kv_h2d_bytes = 0;     // KV host->VRAM promotes (tiering reads), cumulative
+    uint64_t pcie_expert_h2d_bytes = 0; // expert tier swap-ins host->VRAM, cumulative
+    uint64_t expert_tier_swaps = 0;     // expert tier swaps, cumulative
 };
 
 // Candidate rows of forward_batch_cand: row r (in the order of the wanted-logits rows) holds `k` = min(kInkCandidates, vocab)

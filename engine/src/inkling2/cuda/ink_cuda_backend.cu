@@ -112,6 +112,13 @@ public:
             st.active_slots = act;
             st.kv_dtype = kv_dtype_;
             model_.hybrid.stats_total(&st.expert_selections, &st.expert_misses);   // M = 1 (device counters) + batched path
+            st.pcie_expert_h2d_bytes = model_.hybrid.tier_h2d_bytes;
+            st.expert_tier_swaps    = model_.hybrid.tier_swaps_total;
+            if (runner_) {
+                st.pcie_tide_h2d_bytes = runner_->pcie_tide_h2d_bytes;
+                st.pcie_kv_d2h_bytes   = runner_->pcie_kv_d2h_bytes;
+                st.pcie_kv_h2d_bytes   = runner_->pcie_kv_h2d_bytes;
+            }
         }
         return st;
     }

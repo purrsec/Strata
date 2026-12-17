@@ -1950,6 +1950,10 @@ struct InkCudaRunner {
     bool tide_ready = false;
     bool step_tide_active = false;
     int  tide_cur_buf = 0;
+    // PCIe instrumentation (cumulative; surfaced on the engine log at every DONE for the roofline analysis)
+    uint64_t pcie_tide_h2d_bytes = 0;   // KV host->VRAM tide streams (decode/draft reads)
+    uint64_t pcie_kv_d2h_bytes = 0;     // KV VRAM->host demotes (tiering writes)
+    uint64_t pcie_kv_h2d_bytes = 0;     // KV host->VRAM promotes (tiering reads)
     cudaStream_t st_dma = nullptr;
     cudaEvent_t  ev_tide_dma_done[2]  = {};
     cudaEvent_t  ev_tide_comp_done[2] = {};
@@ -2084,6 +2088,8 @@ struct InkCudaRunner {
             i += run;
         }
         INK_CK(cudaMemcpyAsync(d_tide_meta[buf], h_tide_meta[buf], (size_t)cnt * sizeof(InkStreamBlkMeta), cudaMemcpyHostToDevice, st_dma));
+        pcie_tide_h2d_bytes += (uint64_t)cnt * (2 * blk_b + ((kv_dtype == InkKvDtype::BF16C) ? 2 * blk_sc * sizeof(float) : 0))
+                              + (uint64_t)cnt * sizeof(InkStreamBlkMeta);
         INK_CK(cudaEventRecord(ev_tide_dma_done[buf], st_dma));
     }
 
@@ -2476,6 +2482,8 @@ struct InkCudaRunner {
                 }
             }
         }
+        const bool pcie_d2h = (dst_phys >= kv_dev_blocks) && (src_phys < kv_dev_blocks);
+        const bool pcie_h2d = (src_phys >= kv_dev_blocks) && (dst_phys < kv_dev_blocks);
         for (int v = 0; v < kInkVisits; ++v) {
             if (kv_desc[v].is_swa) continue;
             void *sk, *sv, *dk, *dv;
@@ -2485,6 +2493,8 @@ struct InkCudaRunner {
             if (kv_dtype == InkKvDtype::FP16) {
                 INK_CK(cudaMemcpyAsync(dk, sk, blk_el * sizeof(__half), cudaMemcpyDeviceToDevice, st));
                 INK_CK(cudaMemcpyAsync(dv, sv, blk_el * sizeof(__half), cudaMemcpyDeviceToDevice, st));
+                if (pcie_d2h) pcie_kv_d2h_bytes += (uint64_t)2 * blk_el * sizeof(__half);
+                else if (pcie_h2d) pcie_kv_h2d_bytes += (uint64_t)2 * blk_el * sizeof(__half);
             } else {
                 const size_t kb = (kv_dtype == InkKvDtype::BF16C) ? (blk_el * 3u / 2u) : blk_el;
                 const size_t vb = (kv_dtype == InkKvDtype::K8V4) ? (blk_el / 2u) : kb;
@@ -2492,6 +2502,9 @@ struct InkCudaRunner {
                 INK_CK(cudaMemcpyAsync(dv, sv, vb, cudaMemcpyDeviceToDevice, st));
                 INK_CK(cudaMemcpyAsync(dks, sks, blk_sc * sizeof(float), cudaMemcpyDeviceToDevice, st));
                 INK_CK(cudaMemcpyAsync(dvs, svs, blk_sc * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                const uint64_t bb = (uint64_t)(kb + vb + 2 * blk_sc * sizeof(float));
+                if (pcie_d2h) pcie_kv_d2h_bytes += bb;
+                else if (pcie_h2d) pcie_kv_h2d_bytes += bb;
             }
         }
     }
